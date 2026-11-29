@@ -4964,7 +4964,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// Returns the exact staged MemDB used by transaction reads and commit.
     /// Keys on this surface are logical in both API V1 and API V2, matching
     /// client-go's `KVTxn.GetMemBuffer` contract.
-    pub fn get_mem_buffer(&mut self) -> &mut MemDb {
+    pub fn get_mem_buffer(&mut self) -> &Arc<MemDb> {
         self.configure_pipelined_memdb();
         self.buffer.mem_buffer()
     }
@@ -11648,6 +11648,9 @@ mod tests {
     }
 
     #[test]
+    // Its lag backoff feeds the process-wide commit-ts-lag counters that
+    // `TestSetCommitWaitUntilTSO` (serial) measures.
+    #[serial_test::serial]
     #[allow(non_snake_case)]
     fn source_go_integration_tests_option_test_TestSetCommitWaitUntilTSOTimeout() {
         let mut transaction = Transaction::new(
@@ -21236,6 +21239,8 @@ mod tests {
 
     #[cfg(not(feature = "nextgen"))]
     #[tokio::test]
+    // The heartbeat's TTL reads `MANAGED_LOCK_TTL`, which serial tests lower.
+    #[serial_test::serial]
     #[allow(non_snake_case)]
     async fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedCommit() {
         let heartbeats = Arc::new(Mutex::new(Vec::new()));

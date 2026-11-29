@@ -179,7 +179,7 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
     }
 
     /// Returns the exact staged MemDB used by reads and commit.
-    pub fn get_mem_buffer(&mut self) -> &mut crate::transaction::unionstore::MemDb {
+    pub fn get_mem_buffer(&mut self) -> &Arc<crate::transaction::unionstore::MemDb> {
         self.inner.get_mem_buffer()
     }
 

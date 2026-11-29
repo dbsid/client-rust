@@ -275,7 +275,7 @@ pub struct Buffer {
     /// The transaction's single authoritative mutation store. Keys are kept
     /// logical here, like client-go's MemBuffer; physical keyspace prefixes
     /// are added only when constructing TiKV requests.
-    memdb: MemDb,
+    memdb: Arc<MemDb>,
     keyspace: Keyspace,
     primary_key: Option<Key>,
     /// Snapshot read cache only. Transaction mutations and lock flags live
@@ -293,7 +293,7 @@ impl Buffer {
 
     pub(crate) fn new_with_keyspace(is_pessimistic: bool, keyspace: Keyspace) -> Buffer {
         Buffer {
-            memdb: MemDb::new(),
+            memdb: Arc::new(MemDb::new()),
             keyspace,
             primary_key: None,
             snapshot_entries: BTreeMap::new(),
@@ -327,9 +327,10 @@ impl Buffer {
 
     /// Returns the exact MemDB committed by this transaction. Its public key
     /// surface is logical for both API V1 and V2, matching client-go.
-    pub(crate) fn mem_buffer(&mut self) -> &mut MemDb {
-        &mut self.memdb
+    pub(crate) fn mem_buffer(&self) -> &Arc<MemDb> {
+        &self.memdb
     }
+
 
     pub(crate) fn mem_buffer_readonly(&self) -> &MemDb {
         &self.memdb
