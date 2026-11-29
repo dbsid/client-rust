@@ -350,6 +350,9 @@ pub use crate::transaction::SnapshotVisibilityValidator;
 pub use crate::transaction::SyncSnapshot;
 pub use crate::transaction::SyncSnapshotIterator;
 #[doc(inline)]
+pub use crate::transaction::SyncKvSnapshot;
+pub use crate::transaction::SyncUnionStore;
+pub use crate::transaction::UnionStore;
 pub use crate::transaction::SyncTransaction;
 #[doc(inline)]
 pub use crate::transaction::SyncTransactionClient;
