@@ -9,8 +9,8 @@
 /// For configuration changes, the data will contain the ConfChange message and the
 /// context will provide anything needed to assist the configuration change. The context
 /// if for the user to set and use in this case.
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Entry {
     #[prost(enumeration = "EntryType", tag = "1")]
     pub entry_type: i32,
@@ -37,8 +37,8 @@ impl ::prost::Name for Entry {
         "/eraftpb.Entry".into()
     }
 }
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SnapshotMetadata {
     /// The current `ConfState`.
     #[prost(message, optional, tag = "1")]
@@ -60,8 +60,8 @@ impl ::prost::Name for SnapshotMetadata {
         "/eraftpb.SnapshotMetadata".into()
     }
 }
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Snapshot {
     #[prost(bytes = "vec", tag = "1")]
     pub data: ::prost::alloc::vec::Vec<u8>,
@@ -78,7 +78,7 @@ impl ::prost::Name for Snapshot {
         "/eraftpb.Snapshot".into()
     }
 }
-#[allow(clippy::derive_partial_eq_without_eq)]
+#[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Message {
     #[prost(enumeration = "MessageType", tag = "1")]
@@ -127,8 +127,8 @@ impl ::prost::Name for Message {
         "/eraftpb.Message".into()
     }
 }
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HardState {
     #[prost(uint64, tag = "1")]
     pub term: u64,
@@ -147,8 +147,8 @@ impl ::prost::Name for HardState {
         "/eraftpb.HardState".into()
     }
 }
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConfState {
     #[prost(uint64, repeated, tag = "1")]
     pub voters: ::prost::alloc::vec::Vec<u64>,
@@ -177,8 +177,8 @@ impl ::prost::Name for ConfState {
         "/eraftpb.ConfState".into()
     }
 }
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConfChange {
     #[prost(enumeration = "ConfChangeType", tag = "2")]
     pub change_type: i32,
@@ -201,8 +201,8 @@ impl ::prost::Name for ConfChange {
 }
 /// ConfChangeSingle is an individual configuration change operation. Multiple
 /// such operations can be carried out atomically via a ConfChangeV2.
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConfChangeSingle {
     #[prost(enumeration = "ConfChangeType", tag = "1")]
     pub change_type: i32,
@@ -251,7 +251,7 @@ impl ::prost::Name for ConfChangeSingle {
 /// For details on Raft membership changes, see:
 ///
 /// \[1\]: <https://github.com/ongardie/dissertation/blob/master/online-trim.pdf>
-#[allow(clippy::derive_partial_eq_without_eq)]
+#[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConfChangeV2 {
     #[prost(enumeration = "ConfChangeTransition", tag = "1")]
@@ -271,6 +271,7 @@ impl ::prost::Name for ConfChangeV2 {
         "/eraftpb.ConfChangeV2".into()
     }
 }
+#[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum EntryType {
@@ -285,9 +286,9 @@ impl EntryType {
     /// (if the ProtoBuf definition does not change) and safe for programmatic use.
     pub fn as_str_name(&self) -> &'static str {
         match self {
-            EntryType::EntryNormal => "EntryNormal",
-            EntryType::EntryConfChange => "EntryConfChange",
-            EntryType::EntryConfChangeV2 => "EntryConfChangeV2",
+            Self::EntryNormal => "EntryNormal",
+            Self::EntryConfChange => "EntryConfChange",
+            Self::EntryConfChangeV2 => "EntryConfChangeV2",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -300,6 +301,7 @@ impl EntryType {
         }
     }
 }
+#[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum MessageType {
@@ -330,25 +332,25 @@ impl MessageType {
     /// (if the ProtoBuf definition does not change) and safe for programmatic use.
     pub fn as_str_name(&self) -> &'static str {
         match self {
-            MessageType::MsgHup => "MsgHup",
-            MessageType::MsgBeat => "MsgBeat",
-            MessageType::MsgPropose => "MsgPropose",
-            MessageType::MsgAppend => "MsgAppend",
-            MessageType::MsgAppendResponse => "MsgAppendResponse",
-            MessageType::MsgRequestVote => "MsgRequestVote",
-            MessageType::MsgRequestVoteResponse => "MsgRequestVoteResponse",
-            MessageType::MsgSnapshot => "MsgSnapshot",
-            MessageType::MsgHeartbeat => "MsgHeartbeat",
-            MessageType::MsgHeartbeatResponse => "MsgHeartbeatResponse",
-            MessageType::MsgUnreachable => "MsgUnreachable",
-            MessageType::MsgSnapStatus => "MsgSnapStatus",
-            MessageType::MsgCheckQuorum => "MsgCheckQuorum",
-            MessageType::MsgTransferLeader => "MsgTransferLeader",
-            MessageType::MsgTimeoutNow => "MsgTimeoutNow",
-            MessageType::MsgReadIndex => "MsgReadIndex",
-            MessageType::MsgReadIndexResp => "MsgReadIndexResp",
-            MessageType::MsgRequestPreVote => "MsgRequestPreVote",
-            MessageType::MsgRequestPreVoteResponse => "MsgRequestPreVoteResponse",
+            Self::MsgHup => "MsgHup",
+            Self::MsgBeat => "MsgBeat",
+            Self::MsgPropose => "MsgPropose",
+            Self::MsgAppend => "MsgAppend",
+            Self::MsgAppendResponse => "MsgAppendResponse",
+            Self::MsgRequestVote => "MsgRequestVote",
+            Self::MsgRequestVoteResponse => "MsgRequestVoteResponse",
+            Self::MsgSnapshot => "MsgSnapshot",
+            Self::MsgHeartbeat => "MsgHeartbeat",
+            Self::MsgHeartbeatResponse => "MsgHeartbeatResponse",
+            Self::MsgUnreachable => "MsgUnreachable",
+            Self::MsgSnapStatus => "MsgSnapStatus",
+            Self::MsgCheckQuorum => "MsgCheckQuorum",
+            Self::MsgTransferLeader => "MsgTransferLeader",
+            Self::MsgTimeoutNow => "MsgTimeoutNow",
+            Self::MsgReadIndex => "MsgReadIndex",
+            Self::MsgReadIndexResp => "MsgReadIndexResp",
+            Self::MsgRequestPreVote => "MsgRequestPreVote",
+            Self::MsgRequestPreVoteResponse => "MsgRequestPreVoteResponse",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -377,6 +379,7 @@ impl MessageType {
         }
     }
 }
+#[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ConfChangeTransition {
@@ -403,9 +406,9 @@ impl ConfChangeTransition {
     /// (if the ProtoBuf definition does not change) and safe for programmatic use.
     pub fn as_str_name(&self) -> &'static str {
         match self {
-            ConfChangeTransition::Auto => "Auto",
-            ConfChangeTransition::Implicit => "Implicit",
-            ConfChangeTransition::Explicit => "Explicit",
+            Self::Auto => "Auto",
+            Self::Implicit => "Implicit",
+            Self::Explicit => "Explicit",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -418,6 +421,7 @@ impl ConfChangeTransition {
         }
     }
 }
+#[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ConfChangeType {
@@ -432,9 +436,9 @@ impl ConfChangeType {
     /// (if the ProtoBuf definition does not change) and safe for programmatic use.
     pub fn as_str_name(&self) -> &'static str {
         match self {
-            ConfChangeType::AddNode => "AddNode",
-            ConfChangeType::RemoveNode => "RemoveNode",
-            ConfChangeType::AddLearnerNode => "AddLearnerNode",
+            Self::AddNode => "AddNode",
+            Self::RemoveNode => "RemoveNode",
+            Self::AddLearnerNode => "AddLearnerNode",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.

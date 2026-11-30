@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 use tonic::Request as TonicRequest;
+use tonic_prost::ProstCodec;
 
 use crate::async_util::Cancellation;
 use crate::config::Config;
@@ -338,7 +339,7 @@ impl EtcdSafePointKv {
             .unary(
                 request,
                 PathAndQuery::from_static(path),
-                tonic::codec::ProstCodec::default(),
+                ProstCodec::default(),
             )
             .await?
             .into_inner())

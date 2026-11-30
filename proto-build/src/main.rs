@@ -63,14 +63,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prost.boxed(path);
     }
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .emit_rerun_if_changed(false)
         .build_server(true)
         .server_mod_attribute(".", "#[allow(non_camel_case_types)]")
         .include_file("mod.rs")
         .out_dir(staging.path())
         .file_descriptor_set_path(staging.path().join(DESCRIPTOR_FILE))
-        .compile_with_config(prost, &protos, &["proto/include", "proto"])?;
+        .compile_with_config(prost, &protos, &["proto/include".into(), "proto".into()])?;
 
     use_borrowed_key_range_encoder(staging.path())?;
     install_generated_output(staging.path(), Path::new(GENERATED_DIR))?;

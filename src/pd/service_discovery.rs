@@ -41,7 +41,7 @@ pub async fn health_check(channel: Channel, timeout: Duration) -> Result<i32, St
                 tonic::codegen::http::uri::PathAndQuery::from_static(
                     "/grpc.health.v1.Health/Check",
                 ),
-                tonic::codec::ProstCodec::<HealthCheckRequest, HealthCheckResponse>::default(),
+                tonic_prost::ProstCodec::<HealthCheckRequest, HealthCheckResponse>::default(),
             )
             .await?;
         Ok(response.into_inner().status)

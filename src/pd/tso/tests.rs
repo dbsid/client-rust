@@ -105,7 +105,7 @@ where
     B: Body + Send + 'static,
     B::Error: Into<StdError> + Send + 'static,
 {
-    type Response = http::Response<tonic::body::BoxBody>;
+    type Response = http::Response<tonic::body::Body>;
     type Error = Infallible;
     type Future = BoxFuture<Self::Response, Self::Error>;
 
@@ -134,7 +134,7 @@ where
         let service = self.clone();
         match request.uri().path() {
             "/pdpb.PD/GetMinTS" => Box::pin(async move {
-                Ok(tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                     pdpb::GetMinTsResponse,
                     pdpb::GetMinTsRequest,
                 >::default())
@@ -142,7 +142,7 @@ where
                 .await)
             }),
             "/pdpb.PD/GetClusterInfo" => Box::pin(async move {
-                Ok(tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                     pdpb::GetClusterInfoResponse,
                     pdpb::GetClusterInfoRequest,
                 >::default())
@@ -150,7 +150,7 @@ where
                 .await)
             }),
             "/pdpb.PD/GetMembers" => Box::pin(async move {
-                Ok(tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                     pdpb::GetMembersResponse,
                     pdpb::GetMembersRequest,
                 >::default())
@@ -158,7 +158,7 @@ where
                 .await)
             }),
             "/pdpb.PD/GetRegion" => Box::pin(async move {
-                Ok(tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                     pdpb::GetRegionResponse,
                     pdpb::GetRegionRequest,
                 >::default())
@@ -166,7 +166,7 @@ where
                 .await)
             }),
             "/pdpb.PD/GetAllStores" => Box::pin(async move {
-                Ok(tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                     pdpb::GetAllStoresResponse,
                     pdpb::GetAllStoresRequest,
                 >::default())
@@ -174,7 +174,7 @@ where
                 .await)
             }),
             "/pdpb.PD/GetOperator" => Box::pin(async move {
-                Ok(tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                     pdpb::GetOperatorResponse,
                     pdpb::GetOperatorRequest,
                 >::default())
@@ -182,7 +182,7 @@ where
                 .await)
             }),
             "/pdpb.PD/ScanRegions" => Box::pin(async move {
-                Ok(tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                     pdpb::ScanRegionsResponse,
                     pdpb::ScanRegionsRequest,
                 >::default())
@@ -191,14 +191,14 @@ where
             }),
             "/pdpb.PD/Tso" => Box::pin(async move {
                 Ok(
-                    tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .streaming(service, request)
                         .await,
                 )
             }),
             "/pdpb.PD/QueryRegion" => Box::pin(async move {
                 Ok(
-                    tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .streaming(QueryRegionServer(service), request)
                         .await,
                 )
@@ -208,7 +208,7 @@ where
                     .status(200)
                     .header("grpc-status", "12")
                     .header("content-type", "application/grpc")
-                    .body(tonic::body::empty_body())
+                    .body(tonic::body::Body::empty())
                     .unwrap())
             }),
         }
@@ -547,7 +547,7 @@ where
     B: Body + Send + 'static,
     B::Error: Into<StdError> + Send + 'static,
 {
-    type Response = http::Response<tonic::body::BoxBody>;
+    type Response = http::Response<tonic::body::Body>;
     type Error = Infallible;
     type Future = BoxFuture<Self::Response, Self::Error>;
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
@@ -557,7 +557,7 @@ where
         let service = self.clone();
         Box::pin(async move {
             Ok(
-                tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                     .unary(service, request)
                     .await,
             )
@@ -2006,7 +2006,7 @@ where
     B: Body + Send + 'static,
     B::Error: Into<StdError> + Send + 'static,
 {
-    type Response = http::Response<tonic::body::BoxBody>;
+    type Response = http::Response<tonic::body::Body>;
     type Error = Infallible;
     type Future = BoxFuture<Self::Response, Self::Error>;
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
@@ -2026,14 +2026,14 @@ where
         match request.uri().path() {
             "/tsopb.TSO/FindGroupByKeyspaceID" => Box::pin(async move {
                 Ok(
-                    tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(service, request)
                         .await,
                 )
             }),
             "/tsopb.TSO/Tso" => Box::pin(async move {
                 Ok(
-                    tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .streaming(service, request)
                         .await,
                 )
@@ -2369,7 +2369,7 @@ where
     B: Body + Send + 'static,
     B::Error: Into<StdError> + Send + 'static,
 {
-    type Response = http::Response<tonic::body::BoxBody>;
+    type Response = http::Response<tonic::body::Body>;
     type Error = Infallible;
     type Future = BoxFuture<Self::Response, Self::Error>;
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
@@ -2380,7 +2380,7 @@ where
         assert_eq!(request.uri().path(), "/keyspacepb.Keyspace/LoadKeyspace");
         Box::pin(async move {
             Ok(
-                tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                     .unary(service, request)
                     .await,
             )

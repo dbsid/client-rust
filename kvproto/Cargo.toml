@@ -10,6 +10,7 @@ description = "Shared prost/tonic bindings for the kvproto revision used by tikv
 publish = false
 
 [dependencies]
-prost = "0.13"
-prost-types = "0.13"
-tonic = "0.12"
+prost = "0.14"
+prost-types = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
