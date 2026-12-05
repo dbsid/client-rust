@@ -364,13 +364,13 @@ pub(crate) async fn resolve_locks_with_ru_details(
         pd_client,
         keyspace,
         keyspace_name,
-        ResolveLocksContext {
+        ResolveLocksContext::from_data(ResolveLocksContextData {
             rpc_interceptor,
             resource_group_name: resource_group_name.map(ToOwned::to_owned),
             resource_control,
             ru_details,
             ..Default::default()
-        },
+        }),
     )
     .await
 }
@@ -1857,13 +1857,13 @@ async fn resolve_lock_with_retry(
     ru_details: Option<Arc<crate::RuDetails>>,
     _backoff: Backoff,
 ) -> Result<RegionVerId> {
-    let ctx = ResolveLocksContext {
+    let ctx = ResolveLocksContext::from_data(ResolveLocksContextData {
         rpc_interceptor,
         resource_group_name: resource_group_name.map(ToOwned::to_owned),
         resource_control,
         ru_details,
         ..Default::default()
-    };
+    });
     let lock = kvrpcpb::LockInfo {
         key: key.clone(),
         lock_version: start_version,
@@ -1895,7 +1895,7 @@ async fn resolve_lock_with_retry(
 }
 
 #[derive(Clone)]
-pub struct ResolveLocksContext {
+pub struct ResolveLocksContextData {
     // Record the status of each transaction.
     resolved: Arc<Mutex<ResolvedStatusCache>>,
     resolving: Arc<StdMutex<ResolvingLocks>>,
@@ -1915,7 +1915,7 @@ pub struct ResolveLocksContext {
     pub(crate) store_oracle: crate::oracle::StoreOracle,
 }
 
-impl Default for ResolveLocksContext {
+impl Default for ResolveLocksContextData {
     fn default() -> Self {
         Self {
             resolved: Arc::new(Mutex::new(ResolvedStatusCache::default())),
@@ -1933,6 +1933,43 @@ impl Default for ResolveLocksContext {
             async_resolve_pool: AsyncResolveTaskPool::new(ASYNC_READ_RESOLVE_LOCKS.clone()),
             store_oracle: crate::oracle::StoreOracle::default(),
         }
+    }
+}
+
+/// Shared copy-on-write handle for lock resolution context so per-shard
+/// `ResolveLock` plans shrink by ~300 bytes and clone with one `Arc::clone`.
+#[derive(Clone)]
+pub struct ResolveLocksContext {
+    inner: Arc<ResolveLocksContextData>,
+}
+
+impl ResolveLocksContext {
+    pub(crate) fn from_data(data: ResolveLocksContextData) -> Self {
+        Self {
+            inner: Arc::new(data),
+        }
+    }
+}
+
+impl Default for ResolveLocksContext {
+    fn default() -> Self {
+        Self::from_data(ResolveLocksContextData::default())
+    }
+}
+
+impl std::ops::Deref for ResolveLocksContext {
+    type Target = ResolveLocksContextData;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for ResolveLocksContext {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.inner)
     }
 }
 
@@ -2018,7 +2055,7 @@ impl ResolveLocksContext {
     }
 
     fn for_async_cleanup(&self, preserve_request_source: bool) -> Self {
-        Self {
+        Self::from_data(ResolveLocksContextData {
             request_source: if preserve_request_source {
                 self.request_source.clone()
             } else {
@@ -2032,8 +2069,8 @@ impl ResolveLocksContext {
             resource_group_name: None,
             resource_control: None,
             ru_details: None,
-            ..self.clone()
-        }
+            ..(*self.inner).clone()
+        })
     }
 
     /// Configures cleanup concurrency before sharing this context with transactions.
@@ -3827,10 +3864,10 @@ mod tests {
             Cancellation::default(),
             10_000,
         )));
-        let context = ResolveLocksContext {
+        let context = ResolveLocksContext::from_data(ResolveLocksContextData {
             retry_owner: Some(Arc::clone(&owner)),
             ..Default::default()
-        };
+        });
         let mut resolver = LockResolver::new(context);
         let lock = kvrpcpb::LockInfo {
             key: vec![1],
@@ -5537,10 +5574,10 @@ mod ownership_regressions {
             pd,
             Keyspace::Disable,
             None,
-            ResolveLocksContext {
+            ResolveLocksContext::from_data(ResolveLocksContextData {
                 retry_owner: Some(owner.clone()),
                 ..Default::default()
-            },
+            }),
         )
         .await;
         assert!(
@@ -5603,12 +5640,12 @@ mod ownership_regressions {
                 .await
                 .unwrap();
             let owner = Arc::new(Mutex::new(budget));
-            let mut context = ResolveLocksContext {
+            let mut context = ResolveLocksContext::from_data(ResolveLocksContextData {
                 retry_owner: Some(owner.clone()),
                 resource_group_name: Some("foreground".into()),
                 request_source: "external_sql".into(),
                 ..Default::default()
-            };
+            });
             context.set_async_resolve_pool_size(usize::from(admitted));
             let lock = kvrpcpb::LockInfo {
                 key: vec![1],
@@ -5821,11 +5858,11 @@ mod ownership_regressions {
         let owner = Arc::new(Mutex::new(budget));
         let pool =
             AsyncResolveTaskPool::new(Arc::new(Semaphore::new(if admitted { 2 } else { 0 })));
-        let context = ResolveLocksContext {
+        let context = ResolveLocksContext::from_data(ResolveLocksContextData {
             async_resolve_pool: pool.clone(),
             retry_owner: Some(owner.clone()),
             ..Default::default()
-        };
+        });
         let lock = kvrpcpb::LockInfo {
             key: vec![1],
             primary_lock: vec![2],
@@ -5880,10 +5917,10 @@ mod ownership_regressions {
             .await
             .unwrap();
         let owner = Arc::new(Mutex::new(budget));
-        let context = ResolveLocksContext {
+        let context = ResolveLocksContext::from_data(ResolveLocksContextData {
             retry_owner: Some(owner.clone()),
             ..Default::default()
-        };
+        });
         let store = pd.clone().store_for_key(&vec![1].into()).await.unwrap();
         let shared = StdMutex::new(AsyncResolveData::default());
         let mut backoff = OPTIMISTIC_BACKOFF;
@@ -5946,10 +5983,10 @@ mod ownership_regressions {
                 .await
                 .unwrap();
             let owner = Arc::new(Mutex::new(budget));
-            let context = ResolveLocksContext {
+            let context = ResolveLocksContext::from_data(ResolveLocksContextData {
                 retry_owner: Some(owner.clone()),
                 ..Default::default()
-            };
+            });
             let primary_lock = kvrpcpb::LockInfo {
                 secondaries: if fail {
                     vec![vec![1]]
