@@ -2691,35 +2691,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore]
-    fn bench_split_region_batch_get_keys() {
-        let region = crate::RegionWithLeader::default();
-        for count in [1000usize, 5120, 5121] {
-            let iters = 400usize;
-            let mut total_ns = 0u128;
-            let mut sink = 0usize;
-            for _ in 0..iters {
-                let keys: Vec<Vec<u8>> = (0..count)
-                    .map(|i| {
-                        let mut buf = vec![0x74u8; 128];
-                        buf[..8].copy_from_slice(&(i as u64).to_be_bytes());
-                        buf
-                    })
-                    .collect();
-                let t0 = std::time::Instant::now();
-                let batches = super::split_region_batch_get_keys(keys, region.clone());
-                total_ns += t0.elapsed().as_nanos();
-                sink ^= batches.len();
-                std::hint::black_box(&batches);
-            }
-            println!(
-                "M3_BENCH count={count} iters={iters} avg_us={:.2} sink={sink}",
-                (total_ns as f64) / (iters as f64) / 1000.0
-            );
-        }
-    }
-
     #[tokio::test]
     async fn source_snapshot_batch_get_batches_each_region_at_5120_keys() -> crate::Result<()> {
         let batch_sizes = Arc::new(Mutex::new(Vec::new()));

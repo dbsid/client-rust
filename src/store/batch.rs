@@ -2134,9 +2134,10 @@ impl BatchCommandsDispatcher {
             // client-go owns this timer at the batch-connection level. It is
             // reset as soon as a head request is accepted and is not reset by
             // either a completed send or send-loop panic recovery.
-            let lazy_idle_reset = idle_timeout >= Duration::from_secs(2);
+            // client-go resets `idleDetect` on every head. The deadline
+            // follows each head; the timer is re-armed only when it fires
+            // early, so a busy loop never touches the timer wheel.
             let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
-            let mut last_idle_reset_at = Instant::now();
             loop {
                 let generation = AssertUnwindSafe(async {
                     #[cfg(test)]
@@ -2165,18 +2166,12 @@ impl BatchCommandsDispatcher {
                         } else if let Ok(head) = receiver.try_recv() {
                             Some(head)
                         } else {
-                            if !lazy_idle_reset {
-                                idle_sleep.as_mut().reset(idle_deadline);
-                            }
                             tokio::select! {
                                 _ = dispatcher.cancellation.cancelled() => None,
                                 _ = &mut idle_sleep => {
-                                    if lazy_idle_reset {
-                                        let now_tok = tokio::time::Instant::now();
-                                        if now_tok < idle_deadline {
-                                            idle_sleep.as_mut().reset(idle_deadline);
-                                            continue;
-                                        }
+                                    if tokio::time::Instant::now() < idle_deadline {
+                                        idle_sleep.as_mut().reset(idle_deadline);
+                                        continue;
                                     }
                                     idle = true;
                                     None
@@ -2224,21 +2219,8 @@ impl BatchCommandsDispatcher {
                         let metrics = dispatcher.conn_metrics();
                         let head_received_at =
                             collector.last_head_received_at.unwrap_or(send_loop_started);
-                        if !lazy_idle_reset
-                            || head_received_at.saturating_duration_since(last_idle_reset_at)
-                                >= Duration::from_secs(1)
-                        {
-                            idle_deadline = tokio::time::Instant::from_std(head_received_at)
-                                + idle_timeout;
-                            last_idle_reset_at = head_received_at;
-                        }
-                        let after_collect_at = if collector.last_waited_for_overload
-                            || collector.last_extra_fetched.is_some()
-                        {
-                            Instant::now()
-                        } else {
-                            head_received_at
-                        };
+                        idle_deadline =
+                            tokio::time::Instant::from_std(head_received_at) + idle_timeout;
                         metrics.observe_pending_requests(receiver.len() + collected.len());
                         metrics.observe_best_batch_size(policy.average_batch_wait_size);
                         metrics.observe_head_arrival_interval(
@@ -2247,9 +2229,7 @@ impl BatchCommandsDispatcher {
                         metrics.observe_send_loop_wait_head(
                             head_received_at.saturating_duration_since(send_loop_started),
                         );
-                        metrics.observe_send_loop_wait_more(
-                            after_collect_at.saturating_duration_since(send_loop_started),
-                        );
+                        metrics.observe_send_loop_wait_more(send_loop_started.elapsed());
                         if collector.last_waited_for_overload {
                             crate::stats::increment_batch_wait_overload();
                         }
