@@ -556,6 +556,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             resource_control: self.resource_control.clone(),
             response_codec: self.response_codec,
             v1_response_codec: self.v1_response_codec,
+            last_dispatched_target: None,
         };
         dispatch.refresh_snapshot_replica_read_adjustment();
         dispatch
@@ -571,7 +572,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.physical_endpoint_type = store.physical_endpoint_type;
         self.resource_control_replica_number = store.resource_control_replica_number;
         self.resource_control_access_location = store.resource_control_access_location;
-        self.store_token_count = store.store_token_count.clone();
+        self.store_token_count = Some(store.store_token_count.clone());
         self.store_token_store_id = store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
         self.logical_peer_id = store.target_peer.as_ref().map(|peer| peer.id);
         self.logical_store_id = store.target_peer.as_ref().map(|peer| peer.store_id);
@@ -1302,7 +1303,7 @@ mod test {
             resource_control_access_location: AccessLocationType::Unknown,
             predicted_read_bytes: 0,
             ru_details: None,
-            store_token_count: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            store_token_count: None,
             store_token_store_id: 0,
             region_request_runtime_stats: None,
             logical_peer_id: None,
@@ -1319,6 +1320,7 @@ mod test {
             resource_control: None,
             response_codec: None,
             v1_response_codec: None,
+            last_dispatched_target: None,
         };
         dispatch.record_replica_attempt(1);
         dispatch.record_replica_attempt(2);
@@ -1363,7 +1365,7 @@ mod test {
             resource_control_access_location: AccessLocationType::Unknown,
             predicted_read_bytes: 0,
             ru_details: None,
-            store_token_count: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            store_token_count: None,
             store_token_store_id: 0,
             region_request_runtime_stats: None,
             logical_peer_id: None,
@@ -1380,6 +1382,7 @@ mod test {
             resource_control: None,
             response_codec: None,
             v1_response_codec: None,
+            last_dispatched_target: None,
         };
         assert!(dispatch.disable_stale_read_after_lock());
         assert_eq!(
@@ -1437,7 +1440,7 @@ mod test {
             resource_control_access_location: AccessLocationType::Unknown,
             predicted_read_bytes: 0,
             ru_details: None,
-            store_token_count: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            store_token_count: None,
             store_token_store_id: 0,
             region_request_runtime_stats: None,
             logical_peer_id: None,
@@ -1454,6 +1457,7 @@ mod test {
             resource_control: None,
             response_codec: None,
             v1_response_codec: None,
+            last_dispatched_target: None,
         };
 
         dispatch.replica_selector_state.record_attempt(2);
@@ -1468,7 +1472,7 @@ mod test {
         assert_eq!(dispatch.forwarded_host, "leader:20160");
         assert_eq!(dispatch.store_token_store_id, 3);
         assert!(Arc::ptr_eq(
-            &dispatch.store_token_count,
+            dispatch.store_token_count.as_ref().expect("store_token_count set"),
             &store.store_token_count
         ));
         assert!(dispatch.replica_selector_state.is_leader_selectable(2));
@@ -1508,7 +1512,7 @@ mod test {
             resource_control_access_location: AccessLocationType::Unknown,
             predicted_read_bytes: 0,
             ru_details: None,
-            store_token_count: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            store_token_count: None,
             store_token_store_id: 0,
             region_request_runtime_stats: None,
             logical_peer_id: None,
@@ -1525,6 +1529,7 @@ mod test {
             resource_control: None,
             response_codec: None,
             v1_response_codec: None,
+            last_dispatched_target: None,
         };
 
         dispatch.apply_shard(vec![vec![1]]);
