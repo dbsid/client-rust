@@ -1513,7 +1513,7 @@ where
         snapshot_async_batch_get: bool,
         relocated_from: Option<crate::region::RegionVerId>,
     ) -> Result<<Self as Plan>::Result> {
-        let mut shards = current_plan.shards(&pd_client).collect::<Vec<_>>().await;
+        let mut shards = current_plan.take_shards(&pd_client).collect::<Vec<_>>().await;
         // client-go `doActionOnGroupMutations` on the request's grouping. A
         // region error's `batch.relocate` retries a batch whose first key
         // stays in the same region in place, and otherwise runs the action on
@@ -3204,6 +3204,21 @@ pub struct MergeResponse<P: Plan, In, M: Merge<In>> {
     pub phantom: PhantomData<In>,
 }
 
+/// Runs an owned one-shot plan without cloning the plan or its request payload.
+pub(crate) trait PlanOnce: Plan {
+    fn execute_once(self) -> impl Future<Output = Result<Self::Result>> + Send;
+}
+
+impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> PlanOnce
+    for RetryableMultiRegion<P, PdC, R>
+where
+    P::Result: HasKeyErrors + HasRegionError,
+{
+    fn execute_once(self) -> impl Future<Output = Result<Self::Result>> + Send {
+        RetryableMultiRegion::execute_once(self)
+    }
+}
+
 #[async_trait]
 impl<In: Clone + Send + Sync + 'static, P: Plan<Result = Vec<Result<In>>>, M: Merge<In>> Plan
     for MergeResponse<P, In, M>
@@ -3212,6 +3227,17 @@ impl<In: Clone + Send + Sync + 'static, P: Plan<Result = Vec<Result<In>>>, M: Me
 
     async fn execute(&self) -> Result<Self::Result> {
         self.merge.merge(self.inner.execute().await?)
+    }
+}
+
+impl<In: Clone + Send + Sync + 'static, P: PlanOnce<Result = Vec<Result<In>>>, M: Merge<In>>
+    PlanOnce for MergeResponse<P, In, M>
+{
+    fn execute_once(self) -> impl Future<Output = Result<Self::Result>> + Send {
+        let merge = self.merge;
+        self.inner
+            .execute_once()
+            .map(move |result| merge.merge(result?))
     }
 }
 
@@ -4091,6 +4117,21 @@ impl<P: Plan> Clone for ExtractError<P> {
     }
 }
 
+fn extract_plan_errors<T: HasKeyErrors + HasRegionErrors>(mut result: T) -> Result<T> {
+    if let Some(errors) = result.key_errors() {
+        Err(Error::ExtractedErrors(errors))
+    } else if let Some(errors) = result.region_errors() {
+        Err(Error::ExtractedErrors(
+            errors
+                .into_iter()
+                .map(|e| Error::RegionError(Box::new(e)))
+                .collect(),
+        ))
+    } else {
+        Ok(result)
+    }
+}
+
 #[async_trait]
 impl<P: Plan> Plan for ExtractError<P>
 where
@@ -4099,19 +4140,18 @@ where
     type Result = P::Result;
 
     async fn execute(&self) -> Result<Self::Result> {
-        let mut result = self.inner.execute().await?;
-        if let Some(errors) = result.key_errors() {
-            Err(Error::ExtractedErrors(errors))
-        } else if let Some(errors) = result.region_errors() {
-            Err(Error::ExtractedErrors(
-                errors
-                    .into_iter()
-                    .map(|e| Error::RegionError(Box::new(e)))
-                    .collect(),
-            ))
-        } else {
-            Ok(result)
-        }
+        extract_plan_errors(self.inner.execute().await?)
+    }
+}
+
+impl<P: PlanOnce> PlanOnce for ExtractError<P>
+where
+    P::Result: HasKeyErrors + HasRegionErrors,
+{
+    fn execute_once(self) -> impl Future<Output = Result<Self::Result>> + Send {
+        self.inner
+            .execute_once()
+            .map(|result| extract_plan_errors(result?))
     }
 }
 
