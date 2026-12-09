@@ -1533,10 +1533,18 @@ impl<PdC: PdClient> KvStore<PdC> {
             )
         });
         if let Some(selected) = &selected {
-            let admitted = selected
+            let admitted = match selected
                 .controller
-                .on_request_wait(&selected.resource_group_name, selected.request)
-                .await?;
+                .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
+            {
+                Some(res) => res?,
+                None => {
+                    selected
+                        .controller
+                        .on_request_wait(&selected.resource_group_name, selected.request)
+                        .await?
+                }
+            };
             request.set_resource_control_penalty(admitted.penalty);
             request.set_resource_control_priority_if_unset(admitted.priority);
             if let Some(ru_details) = &ru_details {
@@ -1547,6 +1555,23 @@ impl<PdC: PdClient> KvStore<PdC> {
         // (`interceptor.GetRPCInterceptorFromCtx`) runs around the send.
         let response = match crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context) {
             None => client.dispatch_with_timeout(&*request, Some(timeout)).await?,
+            Some(interceptor) if interceptor.can_fast_dispatch() => {
+                let timeout_override = interceptor.timeout_override()?;
+                let need_observe = !interceptor.is_passthrough();
+                let dispatch_started = need_observe.then(Instant::now);
+                let dispatch = client.dispatch_with_timeout(&*request, Some(timeout));
+                let result = if let Some(ov) = timeout_override {
+                    tokio::time::timeout(ov.timeout, dispatch)
+                        .await
+                        .unwrap_or_else(|_| Err((ov.on_timeout)()))
+                } else {
+                    dispatch.await
+                };
+                if let Some(started) = dispatch_started {
+                    interceptor.observe_response(&*request, started.elapsed(), &result);
+                }
+                result?
+            }
             Some(interceptor) => {
                 let request: &dyn Request = &*request;
                 let client = &client;

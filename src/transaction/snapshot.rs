@@ -35,6 +35,12 @@ pub const GET_MAX_BACKOFF_MS: u64 = 20_000;
 /// tracking.
 #[async_trait::async_trait]
 pub trait SnapshotVisibilityValidator: Send + Sync {
+    /// Synchronous fast path for [`Self::check_visibility`] when the check
+    /// needs no async I/O.
+    fn try_check_visibility_sync(&self, _start_timestamp: u64) -> Option<Result<()>> {
+        None
+    }
+
     async fn check_visibility(&self, start_timestamp: u64) -> Result<()>;
 }
 

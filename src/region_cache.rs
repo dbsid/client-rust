@@ -190,6 +190,9 @@ impl CachedRegion {
 
     /// Source `Region.resetSyncFlags`: clears `flags`, returning those set.
     fn take_sync_flags(&self, flags: u8) -> u8 {
+        if self.sync_flags.load(Ordering::Acquire) & flags == 0 {
+            return 0;
+        }
         self.sync_flags.fetch_and(!flags, Ordering::AcqRel) & flags
     }
 
@@ -643,7 +646,7 @@ struct RegionCacheMap {
     /// RegionVerID -> Region. It stores the concrete region caches.
     /// RegionVerID is the unique identifer of a region *across time*.
     // TODO: does it need TTL?
-    ver_id_to_region: HashMap<RegionVerId, CachedRegion>,
+    ver_id_to_region: HashMap<RegionVerId, Arc<CachedRegion>>,
     /// Start_key -> RegionVerID
     ///
     /// Invariant: there are no intersecting regions in the map at any time.
@@ -654,6 +657,16 @@ struct RegionCacheMap {
     /// We don't want to spawn multiple queries querying a same region id. If a
     /// request is on its way, others will wait for its completion.
     on_my_way_id: HashMap<RegionId, Arc<Notify>>,
+}
+
+/// Single-lock snapshot of cached leader store metadata for hot-path RPC routing.
+pub(crate) struct CachedLeaderRouteSnapshot {
+    pub(crate) store: Arc<Store>,
+    pub(crate) liveness: StoreLiveness,
+    pub(crate) health_status: Arc<StoreHealthStatus>,
+    pub(crate) epoch: u32,
+    pub(crate) endpoint_type: EndpointType,
+    pub(crate) access_index: usize,
 }
 
 struct CachedStore {
@@ -1034,6 +1047,33 @@ impl std::fmt::Display for StoreLiveness {
     }
 }
 
+struct RegionCacheWriteGuard<'a> {
+    guard: std::sync::RwLockWriteGuard<'a, RegionCacheMap>,
+    read_snapshot: &'a arc_swap::ArcSwapOption<Vec<(Key, Arc<CachedRegion>)>>,
+}
+
+impl std::ops::Deref for RegionCacheWriteGuard<'_> {
+    type Target = RegionCacheMap;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for RegionCacheWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for RegionCacheWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.read_snapshot.store(None);
+    }
+}
+
 impl RegionCacheMap {
     fn new() -> RegionCacheMap {
         RegionCacheMap {
@@ -1049,6 +1089,7 @@ impl RegionCacheMap {
 pub struct RegionCache<Client = RetryClient<Cluster>> {
     // Go RegionCache.mu. Only in-memory index operations hold this lock.
     region_cache: StdRwLock<RegionCacheMap>,
+    read_snapshot: arc_swap::ArcSwapOption<Vec<(Key, Arc<CachedRegion>)>>,
     store_cache: StdRwLock<HashMap<StoreId, CachedStore>>,
     store_resolve_locks: AsyncMutex<HashMap<StoreId, Arc<AsyncMutex<()>>>>,
     tiflash_compute_store_cache: TiFlashComputeStoreCache,
@@ -1078,15 +1119,22 @@ impl<Client> RegionCache<Client> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn write_regions(&self) -> std::sync::RwLockWriteGuard<'_, RegionCacheMap> {
-        self.region_cache
+    fn write_regions(&self) -> RegionCacheWriteGuard<'_> {
+        let guard = self
+            .region_cache
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.read_snapshot.store(None);
+        RegionCacheWriteGuard {
+            guard,
+            read_snapshot: &self.read_snapshot,
+        }
     }
 
     pub fn new(inner_client: Arc<Client>) -> RegionCache<Client> {
         RegionCache {
             region_cache: StdRwLock::new(RegionCacheMap::new()),
+            read_snapshot: arc_swap::ArcSwapOption::empty(),
             store_cache: StdRwLock::new(HashMap::new()),
             store_resolve_locks: AsyncMutex::new(HashMap::new()),
             tiflash_compute_store_cache: TiFlashComputeStoreCache::default(),
@@ -1240,7 +1288,7 @@ impl<C: Send + Sync> RegionCache<C> {
                 }
                 continue;
             }
-            if let Some(region) = cache.ver_id_to_region.get_mut(&ver_id) {
+            if let Some(region) = cache.ver_id_to_region.get_mut(&ver_id).map(Arc::make_mut) {
                 if region.has_sync_flags(NEED_DELAYED_RELOAD_READY) {
                     continue;
                 }
@@ -1710,6 +1758,49 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         self.get_region_by_key_inner(key, None).await
     }
 
+    /// Allocation-free synchronous cache hit lookup for a single physical key.
+    /// Returns `None` if the key is not cached, expired, or flagged for reload.
+    #[inline]
+    fn lookup_in_snapshot(
+        snap: &[(Key, Arc<CachedRegion>)],
+        key: &[u8],
+    ) -> Option<RegionWithLeader> {
+        let idx = snap.partition_point(|(start_key, _)| <&[u8]>::from(start_key) <= key);
+        if idx == 0 {
+            return None;
+        }
+        let region = &snap[idx - 1].1;
+        if region.region.contains_bytes(key)
+            && region.check_ttl(now_epoch_secs())
+            && !region.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY)
+        {
+            return Some(region.region.clone());
+        }
+        None
+    }
+
+    pub fn try_get_region_by_key_sync(&self, key: &[u8]) -> Option<RegionWithLeader> {
+        if let Some(snap) = self.read_snapshot.load().as_deref() {
+            return Self::lookup_in_snapshot(snap, key);
+        }
+        let snap = {
+            let guard = self.read_regions();
+            let mut entries = Vec::with_capacity(guard.key_to_ver_id.len());
+            for (start_key, ver_id) in &guard.key_to_ver_id {
+                if let Some(region) = guard.ver_id_to_region.get(ver_id) {
+                    entries.push((start_key.clone(), Arc::clone(region)));
+                }
+            }
+            let snap = Arc::new(entries);
+            // Publish under the read lock so no concurrent `write_regions()`
+            // invalidation can interleave between reading the map and storing
+            // the snapshot.
+            self.read_snapshot.store(Some(Arc::clone(&snap)));
+            snap
+        };
+        Self::lookup_in_snapshot(&snap, key)
+    }
+
     /// Locate a cached key or load it using the caller's shared PD retry budget.
     pub async fn get_region_by_key_with_backoff(
         &self,
@@ -1786,7 +1877,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 Err(_) => {
                     if let Some(region) = self.write_regions()
                         .ver_id_to_region
-                        .get_mut(&ver_id)
+                        .get_mut(&ver_id).map(Arc::make_mut)
                     {
                         region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
                     }
@@ -1927,7 +2018,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 Err(_) => {
                     if let Some(region) = self.write_regions()
                         .ver_id_to_region
-                        .get_mut(&ver_id)
+                        .get_mut(&ver_id).map(Arc::make_mut)
                     {
                         region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
                     }
@@ -1939,6 +2030,20 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .load_region_by_end_key_with_stale_retry(key.clone())
             .await?;
         Ok(region)
+    }
+
+    /// Allocation-free synchronous cache hit lookup by [`RegionId`].
+    /// Returns `None` if the region is not cached, expired, or flagged for reload.
+    pub fn try_get_region_by_id_sync(&self, id: RegionId) -> Option<RegionWithLeader> {
+        let regions = self.read_regions();
+        let version = regions.id_to_ver_id.get(&id)?;
+        let region = regions.ver_id_to_region.get(version)?;
+        if region.check_ttl(now_epoch_secs())
+            && !region.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY)
+        {
+            return Some(region.region.clone());
+        }
+        None
     }
 
     // Retrieve cache entry by RegionId. If there's no entry, query PD and update cache.
@@ -1983,7 +2088,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     Err(_) => {
                         if let Some(region) = self.write_regions()
                             .ver_id_to_region
-                            .get_mut(&ver_id)
+                            .get_mut(&ver_id).map(Arc::make_mut)
                         {
                             region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
                         }
@@ -2411,7 +2516,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             refreshed.id_to_ver_id.insert(region.id(), version.clone());
             refreshed
                 .ver_id_to_region
-                .insert(version, CachedRegion::new(region, epochs, now));
+                .insert(version, Arc::new(CachedRegion::new(region, epochs, now)));
         }
 
         let mut current = self.write_regions();
@@ -2582,7 +2687,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .range::<Key, _>(..=key)
             .next_back()
             .map(|(_, version)| version.clone())?;
-        let region = cache.ver_id_to_region.get_mut(&version)?;
+        let region = cache.ver_id_to_region.get_mut(&version).map(Arc::make_mut)?;
         (region.region.contains(key)
             && region.check_ttl(now_epoch_secs())
             && !region.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY))
@@ -2619,7 +2724,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         let mut last_start_key = start_key.clone();
         let now = now_epoch_secs();
         for (_, version) in entries {
-            let Some(region) = cache.ver_id_to_region.get_mut(&version) else {
+            let Some(region) = cache.ver_id_to_region.get_mut(&version).map(Arc::make_mut) else {
                 break;
             };
             if !region.check_ttl(now) || !region.region.contains(&last_start_key) {
@@ -3058,7 +3163,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 .tiflash_cursor
                 .store(cursor, Ordering::Relaxed);
         }
-        cache.ver_id_to_region.insert(new_ver_id, cached_region);
+        cache.ver_id_to_region.insert(new_ver_id, Arc::new(cached_region));
         true
     }
 
@@ -3084,7 +3189,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         if is_known_peer {
             let region = cache
                 .ver_id_to_region
-                .get_mut(&ver_id)
+                .get_mut(&ver_id).map(Arc::make_mut)
                 .expect("cached region disappeared while write-locked");
             region.region.leader = Some(leader);
         } else {
@@ -3092,7 +3197,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             // updating leader.
             cache
                 .ver_id_to_region
-                .get_mut(&ver_id)
+                .get_mut(&ver_id).map(Arc::make_mut)
                 .expect("cached region disappeared while write-locked")
                 .invalidate(InvalidReason::StoreNotFound, true);
         }
@@ -3111,7 +3216,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         keys: Vec<Vec<u8>>,
     ) {
         let mut cache = self.write_regions();
-        let Some(cached) = cache.ver_id_to_region.get_mut(&ver_id) else {
+        let Some(cached) = cache.ver_id_to_region.get_mut(&ver_id).map(Arc::make_mut) else {
             return;
         };
         if cached
@@ -3194,7 +3299,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         reason: InvalidReason,
     ) {
         let mut cache = self.write_regions();
-        if let Some(cached_region) = cache.ver_id_to_region.get_mut(&ver_id) {
+        if let Some(cached_region) = cache.ver_id_to_region.get_mut(&ver_id).map(Arc::make_mut) {
             cached_region.invalidate(reason, true);
         }
     }
@@ -3213,7 +3318,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     pub(crate) async fn mark_region_reload_on_access(&self, ver_id: &RegionVerId) -> bool {
         self.write_regions()
             .ver_id_to_region
-            .get_mut(ver_id)
+            .get_mut(ver_id).map(Arc::make_mut)
             .is_some_and(|region| {
                 region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
                 true
@@ -3227,7 +3332,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     ) -> bool {
         self.write_regions()
             .ver_id_to_region
-            .get_mut(ver_id)
+            .get_mut(ver_id).map(Arc::make_mut)
             .is_some_and(|region| {
                 region.proxy_store_id = proxy_store_id;
                 true
@@ -3237,7 +3342,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     pub(crate) async fn mark_region_delayed_reload(&self, ver_id: &RegionVerId) -> bool {
         self.write_regions()
             .ver_id_to_region
-            .get_mut(ver_id)
+            .get_mut(ver_id).map(Arc::make_mut)
             .is_some_and(|region| {
                 region.set_sync_flags(NEED_DELAYED_RELOAD_PENDING);
                 true
@@ -3544,19 +3649,88 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         ver_id: &RegionVerId,
         store_id: StoreId,
     ) -> bool {
-        let expected = self.read_regions()
-            .ver_id_to_region
-            .get(ver_id)
-            .and_then(|region| region.store_epochs.get(&store_id).copied());
-        let current = self
+        let Some(current) = self
             .store_cache
             .read()
             .unwrap()
             .get(&store_id)
-            .map(|store| store.epoch.load(Ordering::Acquire));
-        expected
-            .zip(current)
-            .is_some_and(|(expected, current)| expected != current)
+            .map(|store| store.epoch.load(Ordering::Acquire))
+        else {
+            return false;
+        };
+        self.store_epoch_is_stale_with_current(ver_id, store_id, current)
+    }
+
+    /// Checks whether `ver_id`'s captured epoch for `store_id` lags `current`.
+    /// Because store epochs start at `0` and only increase monotonically,
+    /// `current == 0` guarantees freshness without locking `region_cache`.
+    #[inline]
+    pub(crate) fn store_epoch_is_stale_with_current(
+        &self,
+        ver_id: &RegionVerId,
+        store_id: StoreId,
+        current: u32,
+    ) -> bool {
+        if current == 0 {
+            return false;
+        }
+        self.read_regions()
+            .ver_id_to_region
+            .get(ver_id)
+            .and_then(|region| region.store_epochs.get(&store_id).copied())
+            .is_some_and(|expected| expected != current)
+    }
+
+    /// Reads all per-store metadata needed to route a cached leader RPC under a
+    /// single `store_cache.read()` acquisition (zero `metapb::Store` deep clone).
+    pub(crate) fn cached_leader_route_snapshot(
+        &self,
+        region: &RegionWithLeader,
+        leader: &metapb::Peer,
+    ) -> Option<Result<CachedLeaderRouteSnapshot>> {
+        let stores = self.store_cache.read().unwrap();
+        let entry = stores.get(&leader.store_id)?;
+        match entry.resolve_state() {
+            StoreResolveState::Resolved | StoreResolveState::NeedCheck => {}
+            StoreResolveState::Tombstone => return Some(Err(store_tombstone_error(leader.store_id))),
+            StoreResolveState::Unresolved => return None,
+        }
+        let store = Arc::clone(&entry.meta);
+        let liveness = StoreLiveness::from_encoded(entry.liveness.load(Ordering::Acquire));
+        let health_status = Arc::clone(&entry.health_status);
+        let epoch = entry.epoch.load(Ordering::Acquire);
+        let endpoint_type = EndpointType::from_store(&store);
+        let selected_is_tiflash = endpoint_type.is_tiflash_related();
+        let mut access_index = 0;
+        let mut found_index = 0;
+        for peer in &region.region.peers {
+            if is_unroutable_peer(region, peer) {
+                continue;
+            }
+            let peer_is_tiflash = if peer.store_id == leader.store_id {
+                selected_is_tiflash
+            } else {
+                stores
+                    .get(&peer.store_id)
+                    .is_some_and(|s| EndpointType::from_store(&s.meta).is_tiflash_related())
+            };
+            if peer_is_tiflash != selected_is_tiflash {
+                continue;
+            }
+            if peer.id == leader.id {
+                found_index = access_index;
+                break;
+            }
+            access_index += 1;
+        }
+        Some(Ok(CachedLeaderRouteSnapshot {
+            store,
+            liveness,
+            health_status,
+            epoch,
+            endpoint_type,
+            access_index: found_index,
+        }))
     }
 
     /// Source `invalidateReplicaStore`: advance a store failure epoch only
@@ -3903,7 +4077,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         let mut non_pending_stores = Vec::new();
         let (cached_region, store_epochs) = {
             let mut regions = self.write_regions();
-            let Some(cached) = regions.ver_id_to_region.get_mut(ver_id) else {
+            let Some(cached) = regions.ver_id_to_region.get_mut(ver_id).map(Arc::make_mut) else {
                 return (all_stores, non_pending_stores);
             };
             if !cached.check_ttl(now_epoch_secs()) {
@@ -3983,7 +4157,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     ) -> std::result::Result<(metapb::Peer, metapb::Store), TiFlashSelectionError> {
         let (cached_region, cursor, store_epochs) = {
             let mut regions = self.write_regions();
-            let Some(cached) = regions.ver_id_to_region.get_mut(&region.ver_id()) else {
+            let Some(cached) = regions.ver_id_to_region.get_mut(&region.ver_id()).map(Arc::make_mut) else {
                 return Err(TiFlashSelectionError::unavailable(
                     TiFlashRpcContextUnavailableReason::CachedRegionMissing,
                     Vec::new(),
@@ -4188,7 +4362,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             let mut regions = self.write_regions();
             regions
                 .ver_id_to_region
-                .get_mut(&region.ver_id())
+                .get_mut(&region.ver_id()).map(Arc::make_mut)
                 .and_then(|cached| {
                     cached
                         .check_ttl(now_epoch_secs())
@@ -5735,7 +5909,7 @@ mod test {
             let mut guard = cache.write_regions();
             guard
                 .ver_id_to_region
-                .get_mut(&cached.ver_id())
+                .get_mut(&cached.ver_id()).map(Arc::make_mut)
                 .unwrap()
                 .ttl
                 .store(now, std::sync::atomic::Ordering::Relaxed);
@@ -5750,7 +5924,7 @@ mod test {
             let mut guard = cache.write_regions();
             guard
                 .ver_id_to_region
-                .get_mut(&cached.ver_id())
+                .get_mut(&cached.ver_id()).map(Arc::make_mut)
                 .unwrap()
                 .ttl
                 .store(now_epoch_secs() - 1, std::sync::atomic::Ordering::Relaxed);
@@ -5836,7 +6010,7 @@ mod test {
         let now = now_epoch_secs();
         cache.write_regions()
             .ver_id_to_region
-            .get_mut(&cached.ver_id())
+            .get_mut(&cached.ver_id()).map(Arc::make_mut)
             .unwrap()
             .ttl
             .store(now, std::sync::atomic::Ordering::Relaxed);
@@ -5874,7 +6048,7 @@ mod test {
         let now = now_epoch_secs();
         cache.write_regions()
             .ver_id_to_region
-            .get_mut(&first.ver_id())
+            .get_mut(&first.ver_id()).map(Arc::make_mut)
             .unwrap()
             .ttl
             .store(now - 1, std::sync::atomic::Ordering::Relaxed);
@@ -5890,7 +6064,7 @@ mod test {
 
         cache.write_regions()
             .ver_id_to_region
-            .get_mut(&unhealthy.ver_id())
+            .get_mut(&unhealthy.ver_id()).map(Arc::make_mut)
             .unwrap()
             .ttl
             .store(now - 1, std::sync::atomic::Ordering::Relaxed);
@@ -8187,7 +8361,7 @@ mod test {
         let version = region_with_leader(3, b"b", b"c").ver_id();
         cache.write_regions()
             .ver_id_to_region
-            .get_mut(&version)
+            .get_mut(&version).map(Arc::make_mut)
             .unwrap()
             .ttl
             .store(now_epoch_secs() - 1, std::sync::atomic::Ordering::Relaxed);
@@ -9236,5 +9410,159 @@ mod test {
         let mut stores = cluster(metapb::StoreState::Offline);
         stores.push(store(5, "ks1b:3930", Some("KS1"), up));
         assert_eq!(addresses(super::reload_tiflash_compute_stores(stores, "KS1")), ["ks1b:3930"]);
+    }
+
+    #[tokio::test]
+    async fn try_get_region_by_key_sync_preserves_reload_flag_for_async_fallback() -> Result<()> {
+        let client = Arc::new(MockRetryClient::default());
+        let region_v1 = RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                start_key: vec![],
+                end_key: vec![],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 11,
+                    store_id: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 11,
+                store_id: 1,
+                ..Default::default()
+            }),
+        );
+        let region_v2 = RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                start_key: vec![],
+                end_key: vec![],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 2,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 11,
+                    store_id: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 11,
+                store_id: 1,
+                ..Default::default()
+            }),
+        );
+        client.regions.lock().await.insert(1, region_v1.clone());
+        let cache = RegionCache::new(client.clone());
+        let loaded = cache.get_region_by_key(&Key::from(b"k".to_vec())).await?;
+        assert_eq!(loaded.ver_id().ver, 1);
+
+        // Warm the lock-free read snapshot.
+        assert_eq!(
+            cache.try_get_region_by_key_sync(b"k").unwrap().ver_id().ver,
+            1
+        );
+
+        // Flag the cached region for reload on access and update PD to v2.
+        client.regions.lock().await.insert(1, region_v2.clone());
+        {
+            let guard = cache.read_regions();
+            guard
+                .ver_id_to_region
+                .get(&region_v1.ver_id())
+                .unwrap()
+                .set_sync_flags(NEED_RELOAD_ON_ACCESS);
+        }
+
+        // Sync lookup must fall back (return None) WITHOUT clearing the flag.
+        assert!(cache.try_get_region_by_key_sync(b"k").is_none());
+        {
+            let guard = cache.read_regions();
+            assert!(guard
+                .ver_id_to_region
+                .get(&region_v1.ver_id())
+                .unwrap()
+                .has_sync_flags(NEED_RELOAD_ON_ACCESS));
+        }
+
+        // Async fallback sees the preserved flag, reloads v2, and invalidates
+        // the snapshot so subsequent sync lookups immediately observe v2.
+        let reloaded = cache.get_region_by_key(&Key::from(b"k".to_vec())).await?;
+        assert_eq!(reloaded.ver_id().ver, 2);
+        assert_eq!(
+            cache.try_get_region_by_key_sync(b"k").unwrap().ver_id().ver,
+            2
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn try_get_region_by_id_sync_preserves_reload_flag_for_async_fallback() -> Result<()> {
+        let client = Arc::new(MockRetryClient::default());
+        let region_v1 = RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                start_key: vec![],
+                end_key: vec![],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 11,
+                    store_id: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 11,
+                store_id: 1,
+                ..Default::default()
+            }),
+        );
+        let region_v2 = RegionWithLeader::new(
+            metapb::Region {
+                id: 1,
+                start_key: vec![],
+                end_key: vec![],
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 2,
+                }),
+                peers: vec![metapb::Peer {
+                    id: 11,
+                    store_id: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(metapb::Peer {
+                id: 11,
+                store_id: 1,
+                ..Default::default()
+            }),
+        );
+        client.regions.lock().await.insert(1, region_v1);
+        let cache = RegionCache::new(client.clone());
+        let loaded = cache.get_region_by_id(1).await?;
+        assert_eq!(loaded.ver_id().ver, 1);
+        assert_eq!(cache.try_get_region_by_id_sync(1).unwrap().ver_id().ver, 1);
+
+        cache.invalidate_region_cache(loaded.ver_id()).await;
+        client.regions.lock().await.insert(1, region_v2);
+
+        // Sync lookup must return None without stripping NEED_RELOAD_ON_ACCESS.
+        assert!(cache.try_get_region_by_id_sync(1).is_none());
+        let reloaded = cache.get_region_by_id(1).await?;
+        assert_eq!(reloaded.ver_id().ver, 2);
+        assert_eq!(cache.try_get_region_by_id_sync(1).unwrap().ver_id().ver, 2);
+        Ok(())
     }
 }

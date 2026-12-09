@@ -99,6 +99,29 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     /// In transactional API, the key and returned region are both decoded (keys in raw format).
+    /// Allocation-free synchronous cache-hit fast path for [`Self::region_for_key`].
+    fn try_region_for_key_sync(&self, _key: &[u8]) -> Option<RegionWithLeader> {
+        None
+    }
+
+    /// Allocation-free synchronous cache-hit fast path for [`Self::region_for_id`].
+    fn try_region_for_id_sync(&self, _id: RegionId) -> Option<RegionWithLeader> {
+        None
+    }
+
+    /// Allocation-free synchronous cache-hit fast path for
+    /// [`Self::map_region_to_store_with_replica`]. Returns `Err(region)` when
+    /// the async path is required.
+    fn try_map_region_to_store_with_replica_sync(
+        &self,
+        region: RegionWithLeader,
+        _config: &ReplicaReadConfig,
+        _selector_state: &ReplicaSelectorState,
+        _is_read_request: bool,
+    ) -> std::result::Result<Result<RegionStore>, RegionWithLeader> {
+        Err(region)
+    }
+
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader>;
 
     /// Locate the region using an inclusive end key, matching client-go's
@@ -1443,6 +1466,28 @@ where
     /// Returns the cached shared trait-object client for `address`.
     /// Every cached `PdRpcClient` connection attaches the region-cache event
     /// listener once on dial (mirroring client-go `NewKVStore`).
+    fn try_shared_kv_client_with_listener_sync(
+        &self,
+        address: &str,
+    ) -> Option<Result<Arc<dyn KvClient + Send + Sync>>> {
+        if self.kv_client_closed.load(Ordering::Acquire) {
+            return Some(Err(crate::Error::StringError(
+                "rpc client is closed".to_owned(),
+            )));
+        }
+        if let Some(cached) = self
+            .kv_client_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(address)
+        {
+            if !cached.client.is_idle() {
+                return Some(Ok(Arc::clone(&cached.shared)));
+            }
+        }
+        None
+    }
+
     async fn shared_kv_client_with_listener(
         &self,
         address: &str,
@@ -1733,8 +1778,169 @@ where
         selector_state: ReplicaSelectorState,
         is_read_request: bool,
     ) -> Result<RegionStore> {
+        let config = config.for_source_build();
+        if matches!(config.read_type, ReplicaReadType::Leader)
+            && !config.stale_read
+            && !self.enable_forwarding
+        {
+            if let Some(leader) = region.leader.as_ref() {
+                if let Some(snap_res) = self
+                    .region_cache
+                    .cached_leader_route_snapshot(&region, leader)
+                {
+                    let snap = snap_res?;
+                    let leader_epoch_stale = self
+                        .region_cache
+                        .store_epoch_is_stale_with_current(&region.ver_id(), leader.store_id, snap.epoch);
+                    let leader_liveness = Some(snap.liveness);
+                    let force_leader = !leader_epoch_stale
+                        && selector_state.should_force_leader(leader.id)
+                        && snap.liveness == StoreLiveness::Reachable;
+                    let needs_mixed_fallback = !force_leader
+                        && source_leader_needs_mixed_fallback(
+                            false,
+                            leader_epoch_stale,
+                            leader_liveness,
+                            &selector_state,
+                            leader.id,
+                        );
+                    let exhausted = source_forwarding_exhausted(
+                        false,
+                        leader_liveness,
+                        &selector_state,
+                        leader.id,
+                        false,
+                    );
+                    let busy_threshold_ms = if selector_state.busy_threshold_disabled() {
+                        0
+                    } else {
+                        config.busy_threshold_ms
+                    };
+                    let leader_busy_offload = is_read_request
+                        && busy_threshold_ms != 0
+                        && (selector_state.is_server_busy(leader.id)
+                            || self.region_cache.estimated_store_wait(leader.store_id)
+                                > Some(Duration::from_millis(u64::from(busy_threshold_ms))));
+                    if !needs_mixed_fallback && !exhausted && !leader_busy_offload {
+                        let kv_client = self
+                            .shared_kv_client_with_listener(&snap.store.address)
+                            .await?;
+                        let store_token_count = self.store_token_count(leader.store_id);
+                        let target_peer = leader.clone();
+                        let route = RegionStore::new(region, kv_client)
+                            .with_target(snap.store.address.clone())
+                            .with_physical_store(snap.store.id, snap.endpoint_type)
+                            .with_target_peer(target_peer)
+                            .with_access_index(snap.access_index)
+                            .with_resource_control_access_location(&self.zone_label, &snap.store)
+                            .with_store_token_count(store_token_count)
+                            .with_health_status(snap.health_status)
+                            .with_source_leader_read()
+                            .with_busy_threshold(busy_threshold_ms);
+                        return Ok(route);
+                    }
+                }
+            }
+        }
         self.route_replica(region, config, selector_state, is_read_request)
             .await
+    }
+
+    fn try_region_for_key_sync(&self, key: &[u8]) -> Option<RegionWithLeader> {
+        self.region_cache.try_get_region_by_key_sync(key)
+    }
+
+    fn try_region_for_id_sync(&self, id: RegionId) -> Option<RegionWithLeader> {
+        self.region_cache.try_get_region_by_id_sync(id)
+    }
+
+    fn try_map_region_to_store_with_replica_sync(
+        &self,
+        region: RegionWithLeader,
+        config: &ReplicaReadConfig,
+        selector_state: &ReplicaSelectorState,
+        is_read_request: bool,
+    ) -> std::result::Result<Result<RegionStore>, RegionWithLeader> {
+        let is_leader = cfg!(feature = "nextgen")
+            || (matches!(config.read_type, ReplicaReadType::Leader) && !config.stale_read);
+        if is_leader && !self.enable_forwarding {
+            if let Some(leader) = region.leader.as_ref() {
+                if let Some(snap_res) = self
+                    .region_cache
+                    .cached_leader_route_snapshot(&region, leader)
+                {
+                    let snap = match snap_res {
+                        Ok(snap) => snap,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    let leader_epoch_stale = self
+                        .region_cache
+                        .store_epoch_is_stale_with_current(
+                            &region.ver_id(),
+                            leader.store_id,
+                            snap.epoch,
+                        );
+                    let leader_liveness = Some(snap.liveness);
+                    let force_leader = !leader_epoch_stale
+                        && selector_state.should_force_leader(leader.id)
+                        && snap.liveness == StoreLiveness::Reachable;
+                    let needs_mixed_fallback = !force_leader
+                        && source_leader_needs_mixed_fallback(
+                            false,
+                            leader_epoch_stale,
+                            leader_liveness,
+                            selector_state,
+                            leader.id,
+                        );
+                    let exhausted = source_forwarding_exhausted(
+                        false,
+                        leader_liveness,
+                        selector_state,
+                        leader.id,
+                        false,
+                    );
+                    let busy_threshold_ms = if cfg!(feature = "nextgen")
+                        || selector_state.busy_threshold_disabled()
+                    {
+                        0
+                    } else {
+                        config.busy_threshold_ms
+                    };
+                    let leader_busy_offload = is_read_request
+                        && busy_threshold_ms != 0
+                        && (selector_state.is_server_busy(leader.id)
+                            || self.region_cache.estimated_store_wait(leader.store_id)
+                                > Some(Duration::from_millis(u64::from(busy_threshold_ms))));
+                    if !needs_mixed_fallback && !exhausted && !leader_busy_offload {
+                        if let Some(kv_client_res) =
+                            self.try_shared_kv_client_with_listener_sync(&snap.store.address)
+                        {
+                            let kv_client = match kv_client_res {
+                                Ok(client) => client,
+                                Err(err) => return Ok(Err(err)),
+                            };
+                            let store_token_count = self.store_token_count(leader.store_id);
+                            let target_peer = leader.clone();
+                            let route = RegionStore::new(region, kv_client)
+                                .with_target(snap.store.address.clone())
+                                .with_physical_store(snap.store.id, snap.endpoint_type)
+                                .with_target_peer(target_peer)
+                                .with_access_index(snap.access_index)
+                                .with_resource_control_access_location(
+                                    &self.zone_label,
+                                    &snap.store,
+                                )
+                                .with_store_token_count(store_token_count)
+                                .with_health_status(snap.health_status)
+                                .with_source_leader_read()
+                                .with_busy_threshold(busy_threshold_ms);
+                            return Ok(Ok(route));
+                        }
+                    }
+                }
+            }
+        }
+        Err(region)
     }
 
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {

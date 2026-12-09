@@ -1353,21 +1353,38 @@ impl ResourceGroupsController {
         Ok(gc.get_meta())
     }
 
+    /// Synchronous fast check for whether a cached, non-tombstone resource
+    /// group has `runaway_settings` configured, without entering a Tokio
+    /// runtime or cloning the `ResourceGroup` protobuf. Returns `None` if the
+    /// group is not locally cached.
+    pub fn has_runaway_settings_cached(&self, resource_group_name: &str) -> Option<bool> {
+        self.with_group_controller(resource_group_name, |gc| {
+            if gc.tombstone.load(Ordering::Acquire) {
+                None
+            } else {
+                Some(gc.get_meta().runaway_settings.is_some())
+            }
+        })
+        .flatten()
+    }
+
     /// The group's local runtime state, or `None` when the controller has no
     /// usable local state for it.
     pub fn get_resource_group_runtime_state(
         &self,
         resource_group_name: &str,
     ) -> Option<ResourceGroupRuntimeState> {
-        let gc = self.load_group_controller(resource_group_name)?;
-        if gc.tombstone.load(Ordering::SeqCst)
-            || !gc.initial_request_completed.load(Ordering::SeqCst)
-        {
-            return None;
-        }
-        Some(ResourceGroupRuntimeState {
-            has_limited_burst: !gc.burstable.load(Ordering::SeqCst),
+        self.with_group_controller(resource_group_name, |gc| {
+            if gc.tombstone.load(Ordering::SeqCst)
+                || !gc.initial_request_completed.load(Ordering::SeqCst)
+            {
+                return None;
+            }
+            Some(ResourceGroupRuntimeState {
+                has_limited_burst: !gc.burstable.load(Ordering::SeqCst),
+            })
         })
+        .flatten()
     }
 
     /// Reports RU consumption directly, such as the TiFlash MPP cost after a

@@ -364,12 +364,20 @@ pub(crate) async fn resolve_locks_with_ru_details(
         pd_client,
         keyspace,
         keyspace_name,
-        ResolveLocksContext {
-            rpc_interceptor,
-            resource_group_name: resource_group_name.map(ToOwned::to_owned),
-            resource_control,
-            ru_details,
-            ..Default::default()
+        {
+            let mut ctx = ResolveLocksContext::default();
+            if rpc_interceptor.is_some()
+                || resource_group_name.is_some()
+                || resource_control.is_some()
+                || ru_details.is_some()
+            {
+                let meta = ctx.meta_mut();
+                meta.rpc_interceptor = rpc_interceptor;
+                meta.resource_group_name = resource_group_name.map(ToOwned::to_owned);
+                meta.resource_control = resource_control;
+                meta.ru_details = ru_details;
+            }
+            ctx
         },
     )
     .await
@@ -497,7 +505,7 @@ async fn resolve_locks_with_context_inner(
         .await;
     }
 
-    let trace_context = context.trace_context.clone();
+    let trace_context = context.trace_context();
     let caller_start_ts = timestamp.version();
     let lock_count = locks.len();
     let for_read = read_lock_context.is_some();
@@ -765,7 +773,7 @@ async fn resolve_locks_with_context_body(
 impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
     /// client-go `oracle.UntilExpired(l.TxnID, ttl, global)`.
     fn until_expired(&self, l: &kvrpcpb::LockInfo, ttl: u64) -> i64 {
-        self.lr.ctx.store_oracle.until_expired(l.lock_version, ttl)
+        self.lr.ctx.store_oracle().until_expired(l.lock_version, ttl)
     }
 
     /// client-go `resolveLocks`' `resolve` closure: the lock's transaction
@@ -785,7 +793,7 @@ impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
                     self.keyspace_name,
                 )
                 .await?;
-            let ttl_expired = self.lr.ctx.store_oracle.is_expired(l.lock_version, status.ttl);
+            let ttl_expired = self.lr.ctx.store_oracle().is_expired(l.lock_version, status.ttl);
             let expired_async_commit_locks = status
                 .primary_lock
                 .as_ref()
@@ -893,7 +901,7 @@ impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
         let keyspace = self.keyspace;
         let keyspace_name = self.keyspace_name.map(ToOwned::to_owned);
         let (lock, status, lite) = (l.clone(), Arc::clone(status), self.lite);
-        let pool = self.lr.ctx.async_resolve_pool.clone();
+        let pool = self.lr.ctx.store_state.async_resolve_pool.clone();
         pool.try_spawn(
             async move {
                 if let Err(error) = resolve_lock(
@@ -1039,11 +1047,11 @@ where
 {
     let plan_builder = match crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
         .keyspace_name_option(keyspace_name)
-        .request_source(&ctx.request_source)
-        .rpc_interceptor_option(ctx.rpc_interceptor.clone())
-        .resource_group_option(ctx.resource_group_name.as_deref())
-        .resource_control_option(ctx.resource_control.clone())
-        .ru_details_option(ctx.ru_details.clone())
+        .request_source(ctx.request_source())
+        .rpc_interceptor_option(ctx.rpc_interceptor())
+        .resource_group_option(ctx.resource_group_name())
+        .resource_control_option(ctx.resource_control())
+        .ru_details_option(ctx.ru_details())
         .max_execution_duration(LOCK_RESOLVER_MAX_WRITE_EXECUTION_DURATION)
         .single_region_with_store(store.clone())
         .await
@@ -1052,7 +1060,7 @@ where
         Err(Error::LeaderNotFound { region }) => {
             pd_client.invalidate_region_cache(region.clone()).await;
             backoff_resolve_lock(
-                &ctx.retry_owner,
+                &ctx.retry_owner().cloned(),
                 backoff,
                 crate::retry::BO_REGION_SCHEDULING,
                 Error::LeaderNotFound { region },
@@ -1074,7 +1082,7 @@ where
                     // off BoRegionMiss and locates its keys again.
                     Err(Error::RegionError(e)) => {
                         backoff_resolve_lock(
-                            &ctx.retry_owner,
+                            &ctx.retry_owner().cloned(),
                             backoff,
                             crate::retry::BO_REGION_MISS,
                             Error::RegionError(e),
@@ -1086,19 +1094,19 @@ where
                 };
                 match action {
                     RegionErrorRetry::Immediate => {
-                        if ctx.retry_owner.is_none() && backoff.next_delay_duration().is_none() {
+                        if ctx.retry_owner().is_none() && backoff.next_delay_duration().is_none() {
                             return Err(Error::RegionError(e));
                         }
                         tokio::task::yield_now().await;
                     }
                     RegionErrorRetry::Backoff(config)
                     | RegionErrorRetry::BackoffPreservingRegionError(config) => {
-                        backoff_resolve_lock(&ctx.retry_owner, backoff, config, Error::RegionError(e))
+                        backoff_resolve_lock(&ctx.retry_owner().cloned(), backoff, config, Error::RegionError(e))
                             .await?;
                     }
                     RegionErrorRetry::TerminalAfterBackoff(config) => {
                         let terminal = Error::RegionError(e.clone());
-                        backoff_resolve_lock(&ctx.retry_owner, backoff, config, Error::RegionError(e))
+                        backoff_resolve_lock(&ctx.retry_owner().cloned(), backoff, config, Error::RegionError(e))
                             .await?;
                         return Err(terminal);
                     }
@@ -1118,7 +1126,7 @@ where
                 store.region_with_leader.get_store_id().ok(),
             )
             .await;
-            backoff_resolve_lock(&ctx.retry_owner, backoff, crate::retry::BO_TIKV_RPC, e).await?;
+            backoff_resolve_lock(&ctx.retry_owner().cloned(), backoff, crate::retry::BO_TIKV_RPC, e).await?;
             Ok(None)
         }
         Err(e) => Err(e),
@@ -1568,10 +1576,10 @@ async fn check_all_secondaries<PdC: PdClient>(
     let keyspace_name = keyspace_name.map(ToOwned::to_owned);
     for (store, cur_keys) in regions {
         let mut check_ctx = ctx.clone();
-        if let Some(owner) = &ctx.retry_owner {
+        if let Some(owner) = ctx.retry_owner() {
             let (child, cancellation) = owner.lock().await.fork();
             cancellations.0.push(cancellation);
-            check_ctx.retry_owner = Some(Arc::new(Mutex::new(child)));
+            check_ctx.meta_mut().retry_owner = Some(Arc::new(Mutex::new(child)));
         }
         let (pd_client, keyspace_name, shared, last_forked, err_tx) = (
             pd_client.clone(),
@@ -1594,13 +1602,13 @@ async fn check_all_secondaries<PdC: PdClient>(
                 &mut backoff,
             )
             .await;
-            if let Some(child) = &check_ctx.retry_owner {
+            if let Some(child) = check_ctx.retry_owner() {
                 *last_forked.lock().unwrap() = Some(child.lock().await.clone());
             }
             let _ = err_tx.send(e);
         };
         if let Err(resolve_fn) = ctx
-            .async_resolve_pool
+            .store_state.async_resolve_pool
             .try_spawn(resolve_fn, "check_secondaries")
         {
             stats::increment_lock_resolver_action("async_check_secondaries_fallback");
@@ -1610,7 +1618,7 @@ async fn check_all_secondaries<PdC: PdClient>(
     drop(err_tx);
 
     let update_using_forked = || async {
-        if let Some(parent) = &ctx.retry_owner {
+        if let Some(parent) = ctx.retry_owner() {
             let last_forked = last_forked.lock().unwrap().take();
             if let Some(last_forked) = last_forked {
                 parent.lock().await.update_using_forked(&last_forked);
@@ -1655,7 +1663,7 @@ fn try_async_resolve_async_resolve_data<PdC: PdClient>(
 ) -> bool {
     let async_ctx = ctx.for_async_cleanup(false);
     let (keyspace_name, lock) = (keyspace_name.map(ToOwned::to_owned), l.clone());
-    ctx.async_resolve_pool
+    ctx.store_state.async_resolve_pool
         .try_spawn(
             async move {
                 if let Err(error) = resolve_async_resolve_data(
@@ -1704,10 +1712,10 @@ async fn resolve_async_resolve_data<PdC: PdClient>(
     // Resolve every lock in the transaction.
     for (store, region_keys) in keys_by_region {
         let mut resolve_ctx = ctx.clone();
-        if let Some(owner) = &ctx.retry_owner {
+        if let Some(owner) = ctx.retry_owner() {
             let (child, cancellation) = owner.lock().await.fork();
             cancellations.0.push(cancellation);
-            resolve_ctx.retry_owner = Some(Arc::new(Mutex::new(child)));
+            resolve_ctx.meta_mut().retry_owner = Some(Arc::new(Mutex::new(child)));
         }
         let (pd_client, keyspace_name, l, status) =
             (pd_client.clone(), keyspace_name.clone(), l.clone(), Arc::clone(&status));
@@ -1727,13 +1735,13 @@ async fn resolve_async_resolve_data<PdC: PdClient>(
                 &mut backoff,
             )
             .await;
-            if let Some(child) = &resolve_ctx.retry_owner {
+            if let Some(child) = resolve_ctx.retry_owner() {
                 *last_forked.lock().unwrap() = Some(child.lock().await.clone());
             }
             let _ = result_tx.send(result);
         };
         if let Err(resolve_fn) = ctx
-            .async_resolve_pool
+            .store_state.async_resolve_pool
             .try_spawn(resolve_fn, "resolve_async_commit_region")
         {
             stats::increment_lock_resolver_action("async_resolve_async_commit_region_fallback");
@@ -1750,7 +1758,7 @@ async fn resolve_async_resolve_data<PdC: PdClient>(
             Err(_) => errs.push("async resolver task was cancelled".to_owned()),
         }
     }
-    if let Some(parent) = &ctx.retry_owner {
+    if let Some(parent) = ctx.retry_owner() {
         let last_forked = last_forked.lock().unwrap().take();
         if let Some(last_forked) = last_forked {
             parent.lock().await.update_using_forked(&last_forked);
@@ -1776,11 +1784,12 @@ where
     F: Future<Output = Result<()>> + Send + 'static,
     B: FnOnce(ResolveLocksContext) -> F + Send + 'static,
 {
-    let pool = context.async_resolve_pool.clone();
+    let pool = context.store_state.async_resolve_pool.clone();
+    let caller_trace_ctx = crate::trace::current_active_trace_context();
     let (result_tx, result_rx) = oneshot::channel();
     let deferred = move |admitted| async move {
         let context = if admitted {
-            context.for_async_cleanup(preserve_request_source)
+            context.for_async_cleanup_with_trace(preserve_request_source, caller_trace_ctx)
         } else {
             context
         };
@@ -1857,13 +1866,18 @@ async fn resolve_lock_with_retry(
     ru_details: Option<Arc<crate::RuDetails>>,
     _backoff: Backoff,
 ) -> Result<RegionVerId> {
-    let ctx = ResolveLocksContext {
-        rpc_interceptor,
-        resource_group_name: resource_group_name.map(ToOwned::to_owned),
-        resource_control,
-        ru_details,
-        ..Default::default()
-    };
+    let mut ctx = ResolveLocksContext::default();
+    if rpc_interceptor.is_some()
+        || resource_group_name.is_some()
+        || resource_control.is_some()
+        || ru_details.is_some()
+    {
+        let meta = ctx.meta_mut();
+        meta.rpc_interceptor = rpc_interceptor;
+        meta.resource_group_name = resource_group_name.map(ToOwned::to_owned);
+        meta.resource_control = resource_control;
+        meta.ru_details = ru_details;
+    }
     let lock = kvrpcpb::LockInfo {
         key: key.clone(),
         lock_version: start_version,
@@ -1894,44 +1908,57 @@ async fn resolve_lock_with_retry(
     }
 }
 
-#[derive(Clone)]
-pub struct ResolveLocksContext {
-    // Record the status of each transaction.
+struct ResolveLocksStoreState {
     resolved: Arc<Mutex<ResolvedStatusCache>>,
     resolving: Arc<StdMutex<ResolvingLocks>>,
-    pub(crate) clean_regions: Arc<RwLock<HashMap<u64, HashSet<RegionVerId>>>>,
-    pub(crate) rpc_interceptor: Option<RpcInterceptorChain>,
-    pub(crate) resource_group_name: Option<String>,
-    pub(crate) request_source: String,
-    pub(crate) resource_control: Option<ResourceGroupControllerHandle>,
-    pub(crate) ru_details: Option<Arc<crate::RuDetails>>,
-    pub(crate) trace_context: crate::trace::TraceContext,
-    pub(crate) pessimistic_region_resolve: bool,
-    pub(crate) force_lite: bool,
-    // Per-operation state; the store-owned context is cloned before attaching it.
-    pub(crate) retry_owner: Option<Arc<Mutex<crate::retry::RetryBackoffer>>>,
+    clean_regions: Arc<RwLock<HashMap<u64, HashSet<RegionVerId>>>>,
     async_resolve_pool: AsyncResolveTaskPool,
     /// client-go `lr.store.GetOracle()`: the store's oracle.
-    pub(crate) store_oracle: crate::oracle::StoreOracle,
+    store_oracle: crate::oracle::StoreOracle,
 }
 
-impl Default for ResolveLocksContext {
+impl Default for ResolveLocksStoreState {
     fn default() -> Self {
         Self {
             resolved: Arc::new(Mutex::new(ResolvedStatusCache::default())),
             resolving: Arc::new(StdMutex::new(ResolvingLocks::default())),
             clean_regions: Arc::new(RwLock::new(HashMap::new())),
-            rpc_interceptor: None,
-            resource_group_name: None,
-            resource_control: None,
-            ru_details: None,
-            request_source: String::new(),
-            trace_context: crate::trace::current_trace_context(),
-            pessimistic_region_resolve: false,
-            force_lite: false,
-            retry_owner: None,
             async_resolve_pool: AsyncResolveTaskPool::new(ASYNC_READ_RESOLVE_LOCKS.clone()),
             store_oracle: crate::oracle::StoreOracle::default(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ResolveLocksRequestMeta {
+    pub(crate) rpc_interceptor: Option<RpcInterceptorChain>,
+    pub(crate) resource_group_name: Option<String>,
+    pub(crate) request_source: String,
+    pub(crate) resource_control: Option<ResourceGroupControllerHandle>,
+    pub(crate) ru_details: Option<Arc<crate::RuDetails>>,
+    pub(crate) trace_context: Option<crate::trace::TraceContext>,
+    // Per-operation state; the store-owned context is cloned before attaching it.
+    pub(crate) retry_owner: Option<Arc<Mutex<crate::retry::RetryBackoffer>>>,
+}
+
+#[derive(Clone)]
+pub struct ResolveLocksContext {
+    // Store-wide lock resolution caches, async cleanup pool, and store oracle
+    // shared behind one Arc so per-RPC `ResolveLocksContext::clone()` does one
+    // atomic refcount bump and stays 24 bytes inline inside `ResolveLock`.
+    store_state: Arc<ResolveLocksStoreState>,
+    pub(crate) pessimistic_region_resolve: bool,
+    pub(crate) force_lite: bool,
+    pub(crate) request_meta: Option<Box<ResolveLocksRequestMeta>>,
+}
+
+impl Default for ResolveLocksContext {
+    fn default() -> Self {
+        Self {
+            store_state: Arc::new(ResolveLocksStoreState::default()),
+            pessimistic_region_resolve: false,
+            force_lite: false,
+            request_meta: None,
         }
     }
 }
@@ -1942,7 +1969,13 @@ impl Default for ResolveLocksContext {
 /// shared lock resolver: the outcome is valid only for that read timestamp.
 #[derive(Default, Clone)]
 pub(crate) struct ReadLockContext {
-    state: Arc<StdRwLock<ReadLockState>>,
+    inner: Arc<ReadLockContextInner>,
+}
+
+#[derive(Default)]
+struct ReadLockContextInner {
+    has_hints: std::sync::atomic::AtomicBool,
+    state: StdRwLock<ReadLockState>,
 }
 
 #[derive(Default)]
@@ -1953,7 +1986,11 @@ struct ReadLockState {
 
 impl ReadLockContext {
     pub(crate) fn add_resolved(&self, txn_id: u64) {
-        self.state.write().unwrap().resolved.insert(txn_id);
+        let mut state = self.inner.state.write().unwrap();
+        state.resolved.insert(txn_id);
+        self.inner
+            .has_hints
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Reset only the timestamp-scoped ignore-lock hints.
@@ -1961,23 +1998,48 @@ impl ReadLockContext {
     /// client-go's `KVSnapshot.SetSnapshotTS` leaves committed read-through
     /// hints intact.
     pub(crate) fn clear_resolved(&self) {
-        self.state.write().unwrap().resolved.clear();
+        if !self
+            .inner
+            .has_hints
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let mut state = self.inner.state.write().unwrap();
+        state.resolved.clear();
+        if state.committed.is_empty() {
+            self.inner
+                .has_hints
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub(crate) fn add_committed(&self, txn_id: u64) {
-        self.state.write().unwrap().committed.insert(txn_id);
+        let mut state = self.inner.state.write().unwrap();
+        state.committed.insert(txn_id);
+        self.inner
+            .has_hints
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn snapshot(&self) -> (Vec<u64>, Vec<u64>) {
-        let state = self.state.read().unwrap();
+        if !self
+            .inner
+            .has_hints
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return (Vec::new(), Vec::new());
+        }
+        let state = self.inner.state.read().unwrap();
         (
             state.resolved.iter().copied().collect(),
             state.committed.iter().copied().collect(),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot_for_request(&self) -> (Vec<u64>, Vec<u64>, ReadLockHintsInRequest) {
-        let state = self.state.read().unwrap();
+        let state = self.inner.state.read().unwrap();
         (
             state.resolved.iter().copied().collect(),
             state.committed.iter().copied().collect(),
@@ -1986,6 +2048,31 @@ impl ReadLockContext {
                 committed: state.committed.clone(),
             },
         )
+    }
+
+    #[inline]
+    pub(crate) fn snapshot_for_request_if_non_empty(
+        &self,
+    ) -> Option<(Vec<u64>, Vec<u64>, ReadLockHintsInRequest)> {
+        if !self
+            .inner
+            .has_hints
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let state = self.inner.state.read().unwrap();
+        if state.resolved.is_empty() && state.committed.is_empty() {
+            return None;
+        }
+        Some((
+            state.resolved.iter().copied().collect(),
+            state.committed.iter().copied().collect(),
+            ReadLockHintsInRequest {
+                resolved: state.resolved.clone(),
+                committed: state.committed.clone(),
+            },
+        ))
     }
 }
 
@@ -2007,34 +2094,139 @@ impl Default for ResolveLocksOptions {
 }
 
 impl ResolveLocksContext {
+    #[inline]
+    pub(crate) fn meta(&self) -> Option<&ResolveLocksRequestMeta> {
+        self.request_meta.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn meta_mut(&mut self) -> &mut ResolveLocksRequestMeta {
+        self.request_meta
+            .get_or_insert_with(|| Box::new(ResolveLocksRequestMeta::default()))
+    }
+
+    #[inline]
+    pub(crate) fn request_source(&self) -> &str {
+        self.meta().map_or("", |m| m.request_source.as_str())
+    }
+
+    #[inline]
+    pub(crate) fn rpc_interceptor(&self) -> Option<RpcInterceptorChain> {
+        self.meta().and_then(|m| m.rpc_interceptor.clone())
+    }
+
+    #[inline]
+    pub(crate) fn resource_group_name(&self) -> Option<&str> {
+        self.meta().and_then(|m| m.resource_group_name.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn resource_control(&self) -> Option<ResourceGroupControllerHandle> {
+        self.meta().and_then(|m| m.resource_control.clone())
+    }
+
+    #[inline]
+    pub(crate) fn ru_details(&self) -> Option<Arc<crate::RuDetails>> {
+        self.meta().and_then(|m| m.ru_details.clone())
+    }
+
+    #[inline]
+    pub(crate) fn trace_context(&self) -> crate::trace::TraceContext {
+        self.meta()
+            .and_then(|m| m.trace_context.clone())
+            .unwrap_or_else(crate::trace::current_trace_context)
+    }
+
+    #[inline]
+    pub(crate) fn retry_owner(&self) -> Option<&Arc<Mutex<crate::retry::RetryBackoffer>>> {
+        self.meta().and_then(|m| m.retry_owner.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn store_oracle(&self) -> &crate::oracle::StoreOracle {
+        &self.store_state.store_oracle
+    }
+
+    pub(crate) fn set_store_oracle(&mut self, store_oracle: crate::oracle::StoreOracle) {
+        if let Some(state) = Arc::get_mut(&mut self.store_state) {
+            state.store_oracle = store_oracle;
+        } else {
+            self.store_state = Arc::new(ResolveLocksStoreState {
+                resolved: Arc::clone(&self.store_state.resolved),
+                resolving: Arc::clone(&self.store_state.resolving),
+                clean_regions: Arc::clone(&self.store_state.clean_regions),
+                async_resolve_pool: self.store_state.async_resolve_pool.clone(),
+                store_oracle,
+            });
+        }
+    }
+
+    pub(crate) fn with_retry_owner(
+        mut self,
+        owner: Arc<Mutex<crate::retry::RetryBackoffer>>,
+    ) -> Self {
+        self.meta_mut().retry_owner = Some(owner);
+        self
+    }
+
     // The client closes this shared owner before retiring its transport.
     pub(crate) fn background_cancellation(&self) -> Cancellation {
-        self.async_resolve_pool.inner.cancellation.child()
+        self.store_state.async_resolve_pool.inner.cancellation.child()
     }
 
     fn for_async_cleanup(&self, preserve_request_source: bool) -> Self {
+        self.for_async_cleanup_with_trace(
+            preserve_request_source,
+            crate::trace::current_active_trace_context(),
+        )
+    }
+
+    fn for_async_cleanup_with_trace(
+        &self,
+        preserve_request_source: bool,
+        caller_trace_context: Option<crate::trace::TraceContext>,
+    ) -> Self {
         Self {
-            request_source: if preserve_request_source {
-                self.request_source.clone()
-            } else {
-                String::new()
-            },
-            retry_owner: Some(Arc::new(Mutex::new(crate::retry::RetryBackoffer::new(
-                self.async_resolve_pool.inner.cancellation.clone(),
-                40_000,
-            )))),
-            rpc_interceptor: None,
-            resource_group_name: None,
-            resource_control: None,
-            ru_details: None,
-            ..self.clone()
+            store_state: Arc::clone(&self.store_state),
+            pessimistic_region_resolve: self.pessimistic_region_resolve,
+            force_lite: self.force_lite,
+            request_meta: Some(Box::new(ResolveLocksRequestMeta {
+                request_source: if preserve_request_source {
+                    self.request_source().to_owned()
+                } else {
+                    String::new()
+                },
+                retry_owner: Some(Arc::new(Mutex::new(crate::retry::RetryBackoffer::new(
+                    self.store_state.async_resolve_pool.inner.cancellation.clone(),
+                    40_000,
+                )))),
+                rpc_interceptor: None,
+                resource_group_name: None,
+                resource_control: None,
+                ru_details: None,
+                trace_context: self
+                    .meta()
+                    .and_then(|m| m.trace_context.clone())
+                    .or(caller_trace_context),
+            })),
         }
     }
 
     /// Configures cleanup concurrency before sharing this context with transactions.
     /// Zero uses inline cleanup without closing the client-owned lifetime.
     pub fn set_async_resolve_pool_size(&mut self, size: usize) {
-        self.async_resolve_pool = AsyncResolveTaskPool::new(Arc::new(Semaphore::new(size)));
+        let pool = AsyncResolveTaskPool::new(Arc::new(Semaphore::new(size)));
+        if let Some(state) = Arc::get_mut(&mut self.store_state) {
+            state.async_resolve_pool = pool;
+        } else {
+            self.store_state = Arc::new(ResolveLocksStoreState {
+                resolved: Arc::clone(&self.store_state.resolved),
+                resolving: Arc::clone(&self.store_state.resolving),
+                clean_regions: Arc::clone(&self.store_state.clean_regions),
+                async_resolve_pool: pool,
+                store_oracle: self.store_state.store_oracle.clone(),
+            });
+        }
     }
 
     /// Cancel and join every detached cleanup owned by this resolver.
@@ -2043,11 +2235,11 @@ impl ResolveLocksContext {
     /// which is the Rust ownership counterpart of `KVStore.Close` calling
     /// `LockResolver.Close` in client-go.
     pub async fn close(&self) {
-        self.async_resolve_pool.close().await;
+        self.store_state.async_resolve_pool.close().await;
     }
 
     pub async fn get_resolved(&self, txn_id: u64) -> Option<Arc<TxnStatus>> {
-        self.resolved.lock().await.statuses.get(&txn_id).cloned()
+        self.store_state.resolved.lock().await.statuses.get(&txn_id).cloned()
     }
 
     /// Record a source transaction beginning a lock-resolution attempt and
@@ -2065,7 +2257,7 @@ impl ResolveLocksContext {
         locks: &[kvrpcpb::LockInfo],
         caller_start_ts: u64,
     ) -> usize {
-        let mut resolving = self.resolving.lock().unwrap();
+        let mut resolving = self.store_state.resolving.lock().unwrap();
         let slots = resolving.locks.entry(caller_start_ts).or_default();
         let token = slots.len();
         slots.push(Some(locks.to_vec()));
@@ -2089,7 +2281,7 @@ impl ResolveLocksContext {
         caller_start_ts: u64,
         token: usize,
     ) {
-        let mut resolving = self.resolving.lock().unwrap();
+        let mut resolving = self.store_state.resolving.lock().unwrap();
         let slot = resolving
             .locks
             .get_mut(&caller_start_ts)
@@ -2105,7 +2297,7 @@ impl ResolveLocksContext {
     }
 
     pub(crate) fn resolving_locks_done_sync(&self, caller_start_ts: u64, token: usize) {
-        let mut resolving = self.resolving.lock().unwrap();
+        let mut resolving = self.store_state.resolving.lock().unwrap();
         let slot = resolving
             .locks
             .get_mut(&caller_start_ts)
@@ -2128,7 +2320,7 @@ impl ResolveLocksContext {
     /// Snapshot every currently active resolving lock in source insertion
     /// order, omitting completed slots.
     pub async fn resolving_locks(&self) -> Vec<ResolvingLock> {
-        let resolving = self.resolving.lock().unwrap();
+        let resolving = self.store_state.resolving.lock().unwrap();
         resolving
             .locks
             .iter()
@@ -2151,7 +2343,7 @@ impl ResolveLocksContext {
             txn_status.status_cacheable(),
             "only determined transaction statuses may enter the resolved cache"
         );
-        let mut cache = self.resolved.lock().await;
+        let mut cache = self.store_state.resolved.lock().await;
         if let Some(existing) = cache.statuses.get(&txn_id) {
             assert!(
                 existing.has_same_determined_status(&txn_status),
@@ -2171,7 +2363,7 @@ impl ResolveLocksContext {
     }
 
     pub async fn is_region_cleaned(&self, txn_id: u64, region: &RegionVerId) -> bool {
-        self.clean_regions
+        self.store_state.clean_regions
             .read()
             .await
             .get(&txn_id)
@@ -2180,7 +2372,7 @@ impl ResolveLocksContext {
     }
 
     pub async fn save_cleaned_region(&mut self, txn_id: u64, region: RegionVerId) {
-        self.clean_regions
+        self.store_state.clean_regions
             .write()
             .await
             .entry(txn_id)
@@ -2348,10 +2540,10 @@ fn is_txn_not_found_error(error: &Error) -> bool {
 impl LockResolver {
     /// Attach operation metadata without creating another resolver owner.
     pub fn with_request_context(mut self, context: &kvrpcpb::Context) -> Self {
-        self.ctx.request_source.clone_from(&context.request_source);
+        self.ctx.meta_mut().request_source.clone_from(&context.request_source);
         // client-go's resolver requests carry the ctx's resource group
         // (`ResourceGroupNameFromCtx`), not the triggering request's.
-        self.ctx.resource_group_name =
+        self.ctx.meta_mut().resource_group_name =
             crate::util::resolver_resource_group_name(&crate::trace::current_trace_context());
         self
     }
@@ -2397,7 +2589,7 @@ impl LockResolver {
         let mut context = self.ctx.clone();
         context.force_lite = opts.lite;
         context.pessimistic_region_resolve = opts.pessimistic_region_resolve;
-        context.retry_owner = Some(retry_owner.clone());
+        context.meta_mut().retry_owner = Some(retry_owner.clone());
         let read_context = ReadLockContext::default();
         let cancellation = retry_owner.lock().await.cancellation().clone();
         if cancellation.is_cancelled() {
@@ -2729,14 +2921,14 @@ impl LockResolver {
         );
         let builder = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, req)
             .keyspace_name_option(keyspace_name)
-            .request_source(self.ctx.request_source.clone())
-            .rpc_interceptor_option(self.ctx.rpc_interceptor.clone())
-            .resource_group_option(self.ctx.resource_group_name.as_deref())
-            .resource_control_option(self.ctx.resource_control.clone())
-            .ru_details_option(self.ctx.ru_details.clone())
+            .request_source(self.ctx.request_source())
+            .rpc_interceptor_option(self.ctx.rpc_interceptor())
+            .resource_group_option(self.ctx.resource_group_name())
+            .resource_control_option(self.ctx.resource_control())
+            .ru_details_option(self.ctx.ru_details())
             .max_execution_duration(LOCK_RESOLVER_MAX_WRITE_EXECUTION_DURATION)
             .count_lock_resolver_action("query_txn_status");
-        let result = if let Some(owner) = &self.ctx.retry_owner {
+        let result = if let Some(owner) = self.ctx.retry_owner() {
             builder
                 .retry_multi_region_with_source_retry_owner(
                     DEFAULT_REGION_BACKOFF,
@@ -2802,11 +2994,11 @@ impl LockResolver {
         stats::increment_lock_resolver_action("batch_resolve");
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
             .keyspace_name_option(keyspace_name)
-            .request_source(self.ctx.request_source.clone())
-            .rpc_interceptor_option(self.ctx.rpc_interceptor.clone())
-            .resource_group_option(self.ctx.resource_group_name.as_deref())
-            .resource_control_option(self.ctx.resource_control.clone())
-            .ru_details_option(self.ctx.ru_details.clone())
+            .request_source(self.ctx.request_source())
+            .rpc_interceptor_option(self.ctx.rpc_interceptor())
+            .resource_group_option(self.ctx.resource_group_name())
+            .resource_control_option(self.ctx.resource_control())
+            .ru_details_option(self.ctx.ru_details())
             .max_execution_duration(LOCK_RESOLVER_MAX_WRITE_EXECUTION_DURATION)
             .single_region_with_store(store.clone())
             .await?
@@ -2836,7 +3028,7 @@ impl LockResolver {
             u64::MAX
         } else {
             self.ctx
-                .store_oracle
+                .store_oracle()
                 .get_low_resolution_timestamp(&pd_client)
                 .await?
         };
@@ -2877,7 +3069,7 @@ impl LockResolver {
                     }
                     if self
                         .ctx
-                        .store_oracle
+                        .store_oracle()
                         .until_expired(lock.lock_version, lock.lock_ttl)
                         <= 0
                     {
@@ -2899,7 +3091,7 @@ impl LockResolver {
                         }));
                     }
 
-                    if let Some(owner) = &self.ctx.retry_owner {
+                    if let Some(owner) = self.ctx.retry_owner() {
                         owner
                             .lock()
                             .await
@@ -3060,8 +3252,8 @@ mod tests {
         };
         let resolver =
             LockResolver::new(ResolveLocksContext::default()).with_request_context(&context);
-        assert_eq!(resolver.ctx.request_source, "internal_others");
-        assert_eq!(resolver.ctx.resource_group_name, None);
+        assert_eq!(resolver.ctx.request_source(), "internal_others");
+        assert_eq!(resolver.ctx.resource_group_name(), None);
     }
 
     #[tokio::test]
@@ -3432,7 +3624,7 @@ mod tests {
         )));
         pd.set_timestamp_sequence([]);
         let context = ResolveLocksContext::default();
-        context.store_oracle.set(oracle.clone());
+        context.store_oracle().set(oracle.clone());
         let owner = Arc::new(Mutex::new(crate::retry::RetryBackoffer::new(
             Cancellation::default(),
             10,
@@ -3706,8 +3898,8 @@ mod tests {
         let _reset = ResetTraceHandlers;
 
         let mut context = ResolveLocksContext::default();
-        context.trace_context =
-            crate::trace::TraceContext::new().with_trace_id(b"lock-trace".to_vec());
+        context.meta_mut().trace_context = Some(
+            crate::trace::TraceContext::new().with_trace_id(b"lock-trace".to_vec()));
         let result = resolve_locks_with_context_result(
             vec![kvrpcpb::LockInfo {
                 lock_type: kvrpcpb::Op::SharedLock as i32,
@@ -3822,10 +4014,7 @@ mod tests {
             Cancellation::default(),
             10_000,
         )));
-        let context = ResolveLocksContext {
-            retry_owner: Some(Arc::clone(&owner)),
-            ..Default::default()
-        };
+        let context = ResolveLocksContext::default().with_retry_owner(Arc::clone(&owner));
         let mut resolver = LockResolver::new(context);
         let lock = kvrpcpb::LockInfo {
             key: vec![1],
@@ -4649,7 +4838,7 @@ mod tests {
         assert_eq!(ASYNC_RESOLVE_LOCK_SEMAPHORE_LIMIT, 10_000);
         let default_context = ResolveLocksContext::default();
         assert!(Arc::ptr_eq(
-            &default_context.async_resolve_pool.inner.semaphore,
+            &default_context.store_state.async_resolve_pool.inner.semaphore,
             &ASYNC_READ_RESOLVE_LOCKS,
         ));
         const TEST_TASK_KIND: &str = "source_pool_test";
@@ -5532,10 +5721,7 @@ mod ownership_regressions {
             pd,
             Keyspace::Disable,
             None,
-            ResolveLocksContext {
-                retry_owner: Some(owner.clone()),
-                ..Default::default()
-            },
+            ResolveLocksContext::default().with_retry_owner(owner.clone()),
         )
         .await;
         assert!(
@@ -5598,12 +5784,9 @@ mod ownership_regressions {
                 .await
                 .unwrap();
             let owner = Arc::new(Mutex::new(budget));
-            let mut context = ResolveLocksContext {
-                retry_owner: Some(owner.clone()),
-                resource_group_name: Some("foreground".into()),
-                request_source: "external_sql".into(),
-                ..Default::default()
-            };
+            let mut context = ResolveLocksContext::default().with_retry_owner(owner.clone());
+            context.meta_mut().resource_group_name = Some("foreground".into());
+            context.meta_mut().request_source = "external_sql".into();
             context.set_async_resolve_pool_size(usize::from(admitted));
             let lock = kvrpcpb::LockInfo {
                 key: vec![1],
@@ -5696,7 +5879,7 @@ mod ownership_regressions {
             }
             received.await.unwrap();
             tokio::time::timeout(Duration::from_secs(1), async {
-                while context.async_resolve_pool.active() != 0 {
+                while context.store_state.async_resolve_pool.active() != 0 {
                     tokio::task::yield_now().await;
                 }
             })
@@ -5816,11 +5999,8 @@ mod ownership_regressions {
         let owner = Arc::new(Mutex::new(budget));
         let pool =
             AsyncResolveTaskPool::new(Arc::new(Semaphore::new(if admitted { 2 } else { 0 })));
-        let context = ResolveLocksContext {
-            async_resolve_pool: pool.clone(),
-            retry_owner: Some(owner.clone()),
-            ..Default::default()
-        };
+        let mut context = ResolveLocksContext::default().with_retry_owner(owner.clone());
+        Arc::get_mut(&mut context.store_state).unwrap().async_resolve_pool = pool.clone();
         let lock = kvrpcpb::LockInfo {
             key: vec![1],
             primary_lock: vec![2],
@@ -5875,10 +6055,7 @@ mod ownership_regressions {
             .await
             .unwrap();
         let owner = Arc::new(Mutex::new(budget));
-        let context = ResolveLocksContext {
-            retry_owner: Some(owner.clone()),
-            ..Default::default()
-        };
+        let context = ResolveLocksContext::default().with_retry_owner(owner.clone());
         let store = pd.clone().store_for_key(&vec![1].into()).await.unwrap();
         let shared = StdMutex::new(AsyncResolveData::default());
         let mut backoff = OPTIMISTIC_BACKOFF;
@@ -5941,10 +6118,7 @@ mod ownership_regressions {
                 .await
                 .unwrap();
             let owner = Arc::new(Mutex::new(budget));
-            let context = ResolveLocksContext {
-                retry_owner: Some(owner.clone()),
-                ..Default::default()
-            };
+            let context = ResolveLocksContext::default().with_retry_owner(owner.clone());
             let primary_lock = kvrpcpb::LockInfo {
                 secondaries: if fail {
                     vec![vec![1]]

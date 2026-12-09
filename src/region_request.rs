@@ -1212,7 +1212,7 @@ where
         ))
         .plan();
     // This sender owns the plan and backoffer for the lifetime of the call.
-    let (mut responses, address) = Box::pin(plan.execute_once_with_target()).await?;
+    let (mut responses, address) = plan.execute_once_with_target().await?;
     let response = match (responses.pop(), responses.is_empty()) {
         (Some(response), true) => response?,
         _ => {

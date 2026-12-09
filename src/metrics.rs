@@ -1373,26 +1373,92 @@ pub(crate) enum TxnCommitProtocol {
 }
 
 /// Adds `value` to the client-go counter shortcut `source_name`.
+struct HotShortcutCounters {
+    generation: u64,
+    aggressive_derived: prometheus::Counter,
+    aggressive_new: prometheus::Counter,
+    aggressive_locked: prometheus::Counter,
+    aggressive_conflict: prometheus::Counter,
+    two_pc_ok: prometheus::Counter,
+    two_pc_err: prometheus::Counter,
+    async_ok: prometheus::Counter,
+    async_err: prometheus::Counter,
+    one_pc_ok: prometheus::Counter,
+    one_pc_err: prometheus::Counter,
+}
+
+impl HotShortcutCounters {
+    fn load(generation: u64) -> Self {
+        let metrics = global_metrics();
+        let get = |name: &str| match metrics.shortcut(name) {
+            Some(ClientGoShortcut::Counter(counter)) => counter.clone(),
+            shortcut => panic!("shortcut {name} is not a counter: {shortcut:?}"),
+        };
+        Self {
+            generation,
+            aggressive_derived: get("AggressiveLockedKeysDerived"),
+            aggressive_new: get("AggressiveLockedKeysNew"),
+            aggressive_locked: get("AggressiveLockedKeysNonForceLock"),
+            aggressive_conflict: get("AggressiveLockedKeysLockedWithConflict"),
+            two_pc_ok: get("TwoPCTxnCounterOk"),
+            two_pc_err: get("TwoPCTxnCounterError"),
+            async_ok: get("AsyncCommitTxnCounterOk"),
+            async_err: get("AsyncCommitTxnCounterError"),
+            one_pc_ok: get("OnePCTxnCounterOk"),
+            one_pc_err: get("OnePCTxnCounterError"),
+        }
+    }
+}
+
+thread_local! {
+    static HOT_SHORTCUT_COUNTERS: std::cell::RefCell<Option<HotShortcutCounters>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn with_hot_shortcut_counters(f: impl FnOnce(&HotShortcutCounters)) {
+    let gen = global_metrics_generation();
+    HOT_SHORTCUT_COUNTERS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.as_ref().is_none_or(|cached| cached.generation != gen) {
+            *guard = Some(HotShortcutCounters::load(gen));
+        }
+        f(guard.as_ref().expect("just initialized"));
+    });
+}
+
 pub(crate) fn add_shortcut_counter(source_name: &str, value: f64) {
-    match global_metrics().shortcut(source_name) {
-        Some(ClientGoShortcut::Counter(counter)) => counter.inc_by(value),
-        shortcut => panic!("shortcut {source_name} is not a counter: {shortcut:?}"),
+    match source_name {
+        "AggressiveLockedKeysDerived" => {
+            if value != 0.0 {
+                with_hot_shortcut_counters(|c| c.aggressive_derived.inc_by(value));
+            }
+        }
+        "AggressiveLockedKeysNew" => {
+            with_hot_shortcut_counters(|c| c.aggressive_new.inc_by(value));
+        }
+        "AggressiveLockedKeysNonForceLock" => {
+            with_hot_shortcut_counters(|c| c.aggressive_locked.inc_by(value));
+        }
+        "AggressiveLockedKeysLockedWithConflict" => {
+            with_hot_shortcut_counters(|c| c.aggressive_conflict.inc_by(value));
+        }
+        _ => match global_metrics().shortcut(source_name) {
+            Some(ClientGoShortcut::Counter(counter)) => counter.inc_by(value),
+            shortcut => panic!("shortcut {source_name} is not a counter: {shortcut:?}"),
+        },
     }
 }
 
 pub(crate) fn record_txn_commit(protocol: TxnCommitProtocol, succeeded: bool) {
-    let source_name = match (protocol, succeeded) {
-        (TxnCommitProtocol::TwoPc, true) => "TwoPCTxnCounterOk",
-        (TxnCommitProtocol::TwoPc, false) => "TwoPCTxnCounterError",
-        (TxnCommitProtocol::AsyncCommit, true) => "AsyncCommitTxnCounterOk",
-        (TxnCommitProtocol::AsyncCommit, false) => "AsyncCommitTxnCounterError",
-        (TxnCommitProtocol::OnePc, true) => "OnePCTxnCounterOk",
-        (TxnCommitProtocol::OnePc, false) => "OnePCTxnCounterError",
-    };
-    match global_metrics().shortcut(source_name) {
-        Some(ClientGoShortcut::Counter(counter)) => counter.inc(),
-        shortcut => panic!("transaction shortcut {source_name} is not a counter: {shortcut:?}"),
-    }
+    with_hot_shortcut_counters(|c| match (protocol, succeeded) {
+        (TxnCommitProtocol::TwoPc, true) => c.two_pc_ok.inc(),
+        (TxnCommitProtocol::TwoPc, false) => c.two_pc_err.inc(),
+        (TxnCommitProtocol::AsyncCommit, true) => c.async_ok.inc(),
+        (TxnCommitProtocol::AsyncCommit, false) => c.async_err.inc(),
+        (TxnCommitProtocol::OnePc, true) => c.one_pc_ok.inc(),
+        (TxnCommitProtocol::OnePc, false) => c.one_pc_err.inc(),
+    });
 }
 
 /// Applies client-go's read-SLI classification to the process-wide metrics.

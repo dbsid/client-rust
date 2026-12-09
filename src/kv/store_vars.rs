@@ -89,6 +89,18 @@ impl ReplicaReadAdjustment {
 pub type ReplicaReadAdjuster = Arc<dyn Fn(usize) -> ReplicaReadAdjustment + Send + Sync>;
 
 impl ReplicaReadConfig {
+    pub const fn default_const() -> Self {
+        Self {
+            read_type: ReplicaReadType::Leader,
+            leader_only: false,
+            prefer_leader: false,
+            stale_read: false,
+            labels: Vec::new(),
+            stores: Vec::new(),
+            busy_threshold_ms: 0,
+        }
+    }
+
     pub const fn leader() -> Self {
         Self {
             read_type: ReplicaReadType::Leader,

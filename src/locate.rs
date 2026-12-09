@@ -495,8 +495,7 @@ pub struct ReplicaCandidate {
 /// from the stable user configuration: retry-plan clones retain it for one
 /// logical request, while the next user request starts empty.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct ReplicaSelectorState {
+struct ReplicaSelectorStateInner {
     attempts: HashMap<u64, u8>,
     attempted_time: HashMap<u64, Duration>,
     deadline_exceeded: HashSet<u64>,
@@ -512,6 +511,93 @@ pub struct ReplicaSelectorState {
     pending_backoffs: HashMap<u64, PendingBackoff>,
 }
 
+impl ReplicaSelectorStateInner {
+    fn is_empty(&self) -> bool {
+        self.attempts.is_empty()
+            && self.attempted_time.is_empty()
+            && self.deadline_exceeded.is_empty()
+            && self.data_is_not_ready.is_empty()
+            && self.leader_busy_peer_id.is_none()
+            && self.leader_busy_count == 0
+            && !self.leader_busy_probed
+            && self.suspect_not_leader.is_empty()
+            && !self.force_leader
+            && self.no_leader.is_empty()
+            && self.server_busy.is_empty()
+            && !self.busy_threshold_disabled
+            && self.pending_backoffs.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq)]
+#[doc(hidden)]
+pub struct ReplicaSelectorState {
+    /// Inline single-peer fast-path slot so first-attempt RPCs record attempt
+    /// count and duration without allocating `ReplicaSelectorStateInner` or
+    /// its `HashMap`s. Migrated into `inner` on spill.
+    inline_peer_id: u64,
+    inline_attempts: u8,
+    inline_has_time: bool,
+    inline_attempted_ns: u64,
+    inner: Option<Box<ReplicaSelectorStateInner>>,
+}
+
+impl ReplicaSelectorState {
+    #[inline]
+    fn has_inline(&self) -> bool {
+        self.inline_attempts != 0 || self.inline_has_time
+    }
+
+    fn materialize_inner_for_eq(&self) -> ReplicaSelectorStateInner {
+        if let Some(inner) = &self.inner {
+            return (**inner).clone();
+        }
+        let mut inner = ReplicaSelectorStateInner::default();
+        if self.inline_attempts != 0 {
+            inner.attempts.insert(self.inline_peer_id, self.inline_attempts);
+        }
+        if self.inline_has_time {
+            inner.attempted_time.insert(
+                self.inline_peer_id,
+                Duration::from_nanos(self.inline_attempted_ns),
+            );
+        }
+        inner
+    }
+}
+
+impl PartialEq for ReplicaSelectorState {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.inner.as_deref(), other.inner.as_deref()) {
+            (None, None) => {
+                if !self.has_inline() && !other.has_inline() {
+                    true
+                } else {
+                    self.inline_peer_id == other.inline_peer_id
+                        && self.inline_attempts == other.inline_attempts
+                        && self.inline_has_time == other.inline_has_time
+                        && self.inline_attempted_ns == other.inline_attempted_ns
+                }
+            }
+            (Some(a), Some(b)) => a == b,
+            (Some(a), None) => {
+                if !other.has_inline() {
+                    a.is_empty()
+                } else {
+                    *a == other.materialize_inner_for_eq()
+                }
+            }
+            (None, Some(b)) => {
+                if !self.has_inline() {
+                    b.is_empty()
+                } else {
+                    self.materialize_inner_for_eq() == *b
+                }
+            }
+        }
+    }
+}
+
 const MAX_REPLICA_ATTEMPTS: u8 = 10;
 const MAX_REPLICA_ATTEMPT_TIME: Duration = Duration::from_secs(50);
 
@@ -522,23 +608,74 @@ struct PendingBackoff {
 }
 
 impl ReplicaSelectorState {
+    #[inline]
+    fn inner_mut(&mut self) -> &mut ReplicaSelectorStateInner {
+        if self.inner.is_none() {
+            let mut inner = Box::<ReplicaSelectorStateInner>::default();
+            if self.inline_attempts != 0 {
+                inner.attempts.insert(self.inline_peer_id, self.inline_attempts);
+                self.inline_attempts = 0;
+            }
+            if self.inline_has_time {
+                inner.attempted_time.insert(
+                    self.inline_peer_id,
+                    Duration::from_nanos(self.inline_attempted_ns),
+                );
+                self.inline_has_time = false;
+                self.inline_attempted_ns = 0;
+            }
+            self.inline_peer_id = 0;
+            self.inner = Some(inner);
+        }
+        self.inner.as_deref_mut().expect("inner initialized")
+    }
+
+    #[inline]
     pub fn attempts(&self, peer_id: u64) -> u8 {
-        self.attempts.get(&peer_id).copied().unwrap_or_default()
+        if let Some(s) = self.inner.as_deref() {
+            return s.attempts.get(&peer_id).copied().unwrap_or_default();
+        }
+        if self.inline_attempts != 0 && self.inline_peer_id == peer_id {
+            self.inline_attempts
+        } else {
+            0
+        }
     }
 
+    #[inline]
     pub fn data_is_not_ready(&self, peer_id: u64) -> bool {
-        self.data_is_not_ready.contains(&peer_id)
+        self.inner
+            .as_deref()
+            .is_some_and(|s| s.data_is_not_ready.contains(&peer_id))
     }
 
+    #[inline]
     pub(crate) fn attempted_time(&self, peer_id: u64) -> Duration {
-        self.attempted_time
-            .get(&peer_id)
-            .copied()
-            .unwrap_or_default()
+        if let Some(s) = self.inner.as_deref() {
+            return s.attempted_time.get(&peer_id).copied().unwrap_or_default();
+        }
+        if self.inline_has_time && self.inline_peer_id == peer_id {
+            Duration::from_nanos(self.inline_attempted_ns)
+        } else {
+            Duration::ZERO
+        }
     }
 
+    #[inline]
     pub(crate) fn record_attempt(&mut self, peer_id: u64) {
-        self.attempts
+        if self.inner.is_none() {
+            if !self.has_inline() {
+                self.inline_peer_id = peer_id;
+                self.inline_attempts = 1;
+                return;
+            }
+            if self.inline_peer_id == peer_id {
+                self.inline_attempts = self.inline_attempts.saturating_add(1);
+                return;
+            }
+        }
+        self.inner_mut()
+            .attempts
             .entry(peer_id)
             .and_modify(|attempts| *attempts = attempts.saturating_add(1))
             .or_insert(1);
@@ -547,38 +684,72 @@ impl ReplicaSelectorState {
     /// Source records wall-clock RPC duration against both the logical target
     /// and a forwarding proxy. Saturation keeps a pathological duration from
     /// wrapping the selector's 50-second exhaustion boundary.
+    #[inline]
     pub(crate) fn record_attempted_time(&mut self, peer_id: u64, duration: Duration) {
-        self.attempted_time
+        if self.inner.is_none() {
+            if let Ok(ns) = u64::try_from(duration.as_nanos()) {
+                if !self.has_inline() {
+                    self.inline_peer_id = peer_id;
+                    self.inline_has_time = true;
+                    self.inline_attempted_ns = ns;
+                    return;
+                }
+                if self.inline_peer_id == peer_id {
+                    if let Some(sum) = self.inline_attempted_ns.checked_add(ns) {
+                        self.inline_has_time = true;
+                        self.inline_attempted_ns = sum;
+                        return;
+                    }
+                }
+            }
+        }
+        self.inner_mut()
+            .attempted_time
             .entry(peer_id)
             .and_modify(|elapsed| *elapsed = elapsed.saturating_add(duration))
             .or_insert(duration);
     }
 
+    #[inline]
     pub(crate) fn is_exhausted(
         &self,
         peer_id: u64,
         max_attempts: u8,
         max_attempt_time: Option<Duration>,
     ) -> bool {
+        if self.inner.is_none() && !self.has_inline() {
+            return 0 >= max_attempts
+                || max_attempt_time.is_some_and(|limit| Duration::ZERO >= limit);
+        }
         self.attempts(peer_id) >= max_attempts
             || max_attempt_time.is_some_and(|limit| self.attempted_time(peer_id) >= limit)
     }
 
     pub(crate) fn mark_deadline_exceeded(&mut self, peer_id: u64) {
-        self.deadline_exceeded.insert(peer_id);
+        self.inner_mut().deadline_exceeded.insert(peer_id);
     }
 
+    #[inline]
     pub(crate) fn deadline_exceeded(&self, peer_id: u64) -> bool {
-        self.deadline_exceeded.contains(&peer_id)
+        self.inner
+            .as_deref()
+            .is_some_and(|s| s.deadline_exceeded.contains(&peer_id))
     }
 
+    #[inline]
     pub(crate) fn has_deadline_exceeded(&self) -> bool {
-        !self.deadline_exceeded.is_empty()
+        self.inner
+            .as_deref()
+            .is_some_and(|s| !s.deadline_exceeded.is_empty())
     }
 
     /// The source leader strategy permits ten sends or fifty cumulative RPC
     /// seconds, unless a selector-local error flag makes the peer unsuitable.
+    #[inline]
     pub(crate) fn is_leader_candidate(&self, peer_id: u64) -> bool {
+        if self.inner.is_none() && !self.has_inline() {
+            return true;
+        }
         !self.is_exhausted(
             peer_id,
             MAX_REPLICA_ATTEMPTS,
@@ -591,23 +762,29 @@ impl ReplicaSelectorState {
     /// temporary skip layered on top of ordinary leader eligibility. Keeping
     /// the predicates separate is important because the mixed strategy may
     /// clear the suspicion and restore an otherwise healthy cached leader.
+    #[inline]
     pub(crate) fn is_leader_selectable(&self, peer_id: u64) -> bool {
+        if self.inner.is_none() && !self.has_inline() {
+            return true;
+        }
         self.is_leader_candidate(peer_id) && !self.should_probe_busy_leader(peer_id)
     }
 
     pub(crate) fn mark_data_is_not_ready(&mut self, peer_id: u64) {
-        self.data_is_not_ready.insert(peer_id);
+        self.inner_mut().data_is_not_ready.insert(peer_id);
     }
 
+    #[inline]
     pub(crate) fn total_attempts(&self) -> u32 {
-        self.attempts
-            .values()
-            .map(|attempts| u32::from(*attempts))
-            .sum()
+        if let Some(s) = self.inner.as_deref() {
+            return s.attempts.values().map(|a| u32::from(*a)).sum();
+        }
+        u32::from(self.inline_attempts)
     }
 
     /// Source stale reads probe an untried leader on their second selector
     /// attempt. `total_attempts == 1` corresponds to entering that attempt.
+    #[inline]
     pub(crate) fn should_probe_stale_leader(&self, leader_peer_id: u64) -> bool {
         self.total_attempts() == 1 && self.attempts(leader_peer_id) == 0
     }
@@ -616,70 +793,85 @@ impl ReplicaSelectorState {
     /// cached leader make the next leader read probe a follower for a
     /// `NotLeader` hint. The counter is owned by the current cached leader.
     pub(crate) fn record_busy_leader(&mut self, leader_peer_id: u64) {
-        if self.leader_busy_probed {
+        let s = self.inner_mut();
+        if s.leader_busy_probed {
             return;
         }
-        if self.leader_busy_peer_id != Some(leader_peer_id) {
-            self.leader_busy_peer_id = Some(leader_peer_id);
-            self.leader_busy_count = 0;
+        if s.leader_busy_peer_id != Some(leader_peer_id) {
+            s.leader_busy_peer_id = Some(leader_peer_id);
+            s.leader_busy_count = 0;
         }
-        self.leader_busy_count = self.leader_busy_count.saturating_add(1);
-        if self.leader_busy_count >= 2 {
-            self.suspect_not_leader.insert(leader_peer_id);
-            self.leader_busy_probed = true;
+        s.leader_busy_count = s.leader_busy_count.saturating_add(1);
+        if s.leader_busy_count >= 2 {
+            s.suspect_not_leader.insert(leader_peer_id);
+            s.leader_busy_probed = true;
         }
     }
 
+    #[inline]
     pub(crate) fn should_probe_busy_leader(&self, leader_peer_id: u64) -> bool {
-        self.suspect_not_leader.contains(&leader_peer_id)
+        self.inner
+            .as_deref()
+            .is_some_and(|s| s.suspect_not_leader.contains(&leader_peer_id))
     }
 
     /// Clears source's selector-local suspicion after every follower probe is
     /// exhausted. The shared region cache remains valid and the old leader is
     /// retried with the ordinary server-busy backoff behavior.
     pub(crate) fn restore_suspect_leader(&mut self, leader_peer_id: u64) -> bool {
-        self.suspect_not_leader.remove(&leader_peer_id) && self.is_leader_candidate(leader_peer_id)
+        let removed = self
+            .inner
+            .as_deref_mut()
+            .is_some_and(|s| s.suspect_not_leader.remove(&leader_peer_id));
+        removed && self.is_leader_candidate(leader_peer_id)
     }
 
     /// A concrete replacement leader switches client-go's selector to
     /// leader-read mode when that peer has not already been exhausted.
     pub(crate) fn record_not_leader(&mut self, target_peer_id: u64, leader_peer_id: u64) {
-        self.no_leader.insert(target_peer_id);
-
-        // `replica.onUpdateLeader` gives an exhausted hinted leader one final
-        // chance, then clears only the NotLeader/suspect flags.
-        if self.is_exhausted(
+        let exhausted = self.is_exhausted(
             leader_peer_id,
             MAX_REPLICA_ATTEMPTS,
             Some(MAX_REPLICA_ATTEMPT_TIME),
-        ) {
-            self.attempts
+        );
+        let s = self.inner_mut();
+        s.no_leader.insert(target_peer_id);
+
+        // `replica.onUpdateLeader` gives an exhausted hinted leader one final
+        // chance, then clears only the NotLeader/suspect flags.
+        if exhausted {
+            s.attempts
                 .insert(leader_peer_id, MAX_REPLICA_ATTEMPTS - 1);
-            self.attempted_time.remove(&leader_peer_id);
+            s.attempted_time.remove(&leader_peer_id);
         }
-        self.no_leader.remove(&leader_peer_id);
-        self.suspect_not_leader.remove(&leader_peer_id);
+        s.no_leader.remove(&leader_peer_id);
+        s.suspect_not_leader.remove(&leader_peer_id);
         if self.is_leader_candidate(leader_peer_id) {
-            self.force_leader = true;
+            self.inner_mut().force_leader = true;
         }
     }
 
+    #[inline]
     pub(crate) fn should_force_leader(&self, leader_peer_id: u64) -> bool {
-        self.force_leader && self.is_leader_selectable(leader_peer_id)
+        self.inner.as_deref().is_some_and(|s| s.force_leader)
+            && self.is_leader_selectable(leader_peer_id)
     }
 
     /// A hintless NotLeader reply marks only the current selector's attempted
     /// peer. After the source scheduling backoff, leader-read selection must
     /// not immediately send to that known non-leader again.
     pub(crate) fn mark_no_leader(&mut self, peer_id: u64) {
-        self.no_leader.insert(peer_id);
+        self.inner_mut().no_leader.insert(peer_id);
     }
 
     /// Whether this request already received a hintless NotLeader from the peer.
     /// Embedded cache adapters use the same state to bypass forwarding; they
     /// must not reconstruct a second request history.
+    #[inline]
     pub fn has_no_leader(&self, peer_id: u64) -> bool {
-        self.no_leader.contains(&peer_id)
+        self.inner
+            .as_deref()
+            .is_some_and(|s| s.no_leader.contains(&peer_id))
     }
 
     /// Source `onRegionNotFound` invalidates the shared region immediately
@@ -689,24 +881,30 @@ impl ReplicaSelectorState {
         if self.attempts(leader_peer_id) != 0 {
             return false;
         }
-        self.force_leader = true;
+        self.inner_mut().force_leader = true;
         true
     }
 
     pub(crate) fn record_server_busy(&mut self, peer_id: u64) {
-        self.server_busy.insert(peer_id);
+        self.inner_mut().server_busy.insert(peer_id);
     }
 
+    #[inline]
     pub fn is_server_busy(&self, peer_id: u64) -> bool {
-        self.server_busy.contains(&peer_id)
+        self.inner
+            .as_deref()
+            .is_some_and(|s| s.server_busy.contains(&peer_id))
     }
 
     pub(crate) fn disable_busy_threshold(&mut self) {
-        self.busy_threshold_disabled = true;
+        self.inner_mut().busy_threshold_disabled = true;
     }
 
+    #[inline]
     pub(crate) fn busy_threshold_disabled(&self) -> bool {
-        self.busy_threshold_disabled
+        self.inner
+            .as_deref()
+            .is_some_and(|s| s.busy_threshold_disabled)
     }
 
     /// Defers a fast-retry delay until the selector returns to the same
@@ -717,12 +915,15 @@ impl ReplicaSelectorState {
         config: RetryConfig,
         reason: String,
     ) {
-        self.pending_backoffs
+        self.inner_mut()
+            .pending_backoffs
             .insert(store_id, PendingBackoff { config, reason });
     }
 
     pub(crate) fn take_pending_backoff(&mut self, store_id: u64) -> Option<(RetryConfig, String)> {
-        self.pending_backoffs
+        self.inner
+            .as_deref_mut()?
+            .pending_backoffs
             .remove(&store_id)
             .map(|pending| (pending.config, pending.reason))
     }
@@ -731,7 +932,9 @@ impl ReplicaSelectorState {
     /// class with the largest base delay wins. It deliberately leaves the map
     /// intact because this selector terminates immediately afterward.
     pub(crate) fn largest_pending_backoff(&self) -> Option<(RetryConfig, String)> {
-        self.pending_backoffs
+        self.inner
+            .as_deref()?
+            .pending_backoffs
             .values()
             .max_by_key(|pending| pending.config.base_ms)
             .map(|pending| (pending.config, pending.reason.clone()))
@@ -739,18 +942,22 @@ impl ReplicaSelectorState {
 
     #[cfg(test)]
     pub(crate) fn pending_backoff_count(&self) -> usize {
-        self.pending_backoffs.len()
+        self.inner
+            .as_deref()
+            .map_or(0, |s| s.pending_backoffs.len())
     }
 
     /// Source `onFlashbackInProgress` abandons a replica read and retries
     /// through the leader without a busy threshold.
     pub(crate) fn force_leader_after_flashback(&mut self) {
-        self.force_leader = true;
-        self.disable_busy_threshold();
+        let s = self.inner_mut();
+        s.force_leader = true;
+        s.busy_threshold_disabled = true;
     }
 
     /// Source stale-read retries switch to a normal replica read once the
     /// leader has already been attempted and is neither timed out nor busy.
+    #[inline]
     pub(crate) fn should_retry_stale_as_replica(&self, leader_peer_id: u64) -> bool {
         self.attempts(leader_peer_id) > 0
             && !self.deadline_exceeded(leader_peer_id)

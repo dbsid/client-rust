@@ -1949,7 +1949,7 @@ async fn source_go_integration_tests_lock_test_TestResolveLockWithTiKVSideAsync(
         let mut interceptor_chain = crate::RpcInterceptorChain::new();
         interceptor_chain.link(interceptor);
         let mut context = ResolveLocksContext::default();
-        context.rpc_interceptor = Some(interceptor_chain);
+        context.meta_mut().rpc_interceptor = Some(interceptor_chain);
         context.set_async_resolve_pool_size(if admitted { keys.len() } else { 0 });
         let context_owner = context.clone();
         let read_locks = crate::transaction::ReadLockContext::default();

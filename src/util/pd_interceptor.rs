@@ -63,6 +63,21 @@ where
         self.inner.clone().map_region_to_store(region).await
     }
 
+    fn try_map_region_to_store_with_replica_sync(
+        &self,
+        region: RegionWithLeader,
+        config: &ReplicaReadConfig,
+        selector_state: &ReplicaSelectorState,
+        is_read_request: bool,
+    ) -> std::result::Result<Result<RegionStore>, RegionWithLeader> {
+        self.inner.try_map_region_to_store_with_replica_sync(
+            region,
+            config,
+            selector_state,
+            is_read_request,
+        )
+    }
+
     async fn map_region_to_store_with_replica(
         self: Arc<Self>,
         region: RegionWithLeader,
@@ -86,6 +101,14 @@ where
             .clone()
             .map_region_to_tiflash_store(region, load_balance, labels)
             .await
+    }
+
+    fn try_region_for_key_sync(&self, key: &[u8]) -> Option<RegionWithLeader> {
+        self.inner.try_region_for_key_sync(key)
+    }
+
+    fn try_region_for_id_sync(&self, id: RegionId) -> Option<RegionWithLeader> {
+        self.inner.try_region_for_id_sync(id)
     }
 
     async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {

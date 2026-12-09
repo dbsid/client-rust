@@ -78,6 +78,11 @@ impl Eq for RegionWithLeader {}
 impl RegionWithLeader {
     pub fn contains(&self, key: &Key) -> bool {
         let key: &[u8] = key.into();
+        self.contains_bytes(key)
+    }
+
+    #[inline]
+    pub fn contains_bytes(&self, key: &[u8]) -> bool {
         let start_key = &self.region.start_key;
         let end_key = &self.region.end_key;
         key >= start_key.as_slice() && (key < end_key.as_slice() || end_key.is_empty())

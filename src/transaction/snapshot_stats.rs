@@ -494,10 +494,9 @@ impl SnapshotRuntimeStats {
         Arc::clone(&self.region_request_stats)
     }
 
+    #[inline]
     pub(crate) fn interceptor(self: &Arc<Self>) -> Arc<dyn RpcInterceptor> {
-        Arc::new(SnapshotRuntimeStatsInterceptor {
-            stats: Arc::clone(self),
-        })
+        Arc::clone(self) as Arc<dyn RpcInterceptor>
     }
 
     fn record_rpc(&self, command: SnapshotRpcCommand, duration: Duration) {
@@ -561,7 +560,9 @@ impl SnapshotRuntimeStats {
 }
 
 pub(crate) fn snapshot_read_sli_interceptor() -> Arc<dyn RpcInterceptor> {
-    Arc::new(SnapshotReadSliInterceptor)
+    static INSTANCE: std::sync::LazyLock<Arc<dyn RpcInterceptor>> =
+        std::sync::LazyLock::new(|| Arc::new(SnapshotReadSliInterceptor));
+    Arc::clone(&INSTANCE)
 }
 
 struct SnapshotReadSliInterceptor;
@@ -573,6 +574,21 @@ impl RpcInterceptor for SnapshotReadSliInterceptor {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn can_fast_dispatch(&self) -> bool {
+        true
+    }
+
+    fn observe_response(
+        &self,
+        _: &dyn Request,
+        _: Duration,
+        result: &RpcDispatchResult,
+    ) {
+        if let Ok(response) = result {
+            observe_snapshot_read_sli(response.as_ref());
+        }
     }
 
     fn wrap<'a>(
@@ -802,17 +818,35 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-struct SnapshotRuntimeStatsInterceptor {
-    stats: Arc<SnapshotRuntimeStats>,
-}
-
-impl RpcInterceptor for SnapshotRuntimeStatsInterceptor {
+impl RpcInterceptor for SnapshotRuntimeStats {
     fn name(&self) -> &str {
         "snapshot-runtime-stats"
     }
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn can_fast_dispatch(&self) -> bool {
+        true
+    }
+
+    fn observe_response(
+        &self,
+        request: &dyn Request,
+        elapsed: Duration,
+        result: &RpcDispatchResult,
+    ) {
+        if let Some(command) = snapshot_rpc_command(request) {
+            self.record_rpc(command, elapsed);
+        }
+        if let Ok(response) = result {
+            if let Some((detail, payload_bytes)) =
+                snapshot_point_response(request, response.as_ref())
+            {
+                self.record_point_response(detail, payload_bytes);
+            }
+        }
     }
 
     fn wrap<'a>(
@@ -822,18 +856,17 @@ impl RpcInterceptor for SnapshotRuntimeStatsInterceptor {
         next: RpcNext<'a>,
     ) -> BoxFuture<'a, RpcDispatchResult> {
         let command = snapshot_rpc_command(request);
-        let stats = Arc::clone(&self.stats);
         Box::pin(async move {
             let started = Instant::now();
             let result = next().await;
             if let Some(command) = command {
-                stats.record_rpc(command, started.elapsed());
+                self.record_rpc(command, started.elapsed());
             }
             if let Ok(response) = &result {
                 if let Some((detail, payload_bytes)) =
                     snapshot_point_response(request, response.as_ref())
                 {
-                    stats.record_point_response(detail, payload_bytes);
+                    self.record_point_response(detail, payload_bytes);
                 }
             }
             result

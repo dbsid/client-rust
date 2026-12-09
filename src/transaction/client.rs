@@ -133,6 +133,10 @@ struct StoreVisibility(Arc<crate::tikv::TxnSafePointCache>);
 
 #[async_trait]
 impl crate::SnapshotVisibilityValidator for StoreVisibility {
+    fn try_check_visibility_sync(&self, start_timestamp: u64) -> Option<Result<()>> {
+        Some(self.0.check_visibility(start_timestamp))
+    }
+
     async fn check_visibility(&self, start_timestamp: u64) -> Result<()> {
         self.0.check_visibility(start_timestamp)
     }
@@ -148,6 +152,22 @@ impl Drop for PdReadTimestampValidator {
 
 #[async_trait]
 impl ReadTimestampValidator for PdReadTimestampValidator {
+    fn try_validate_read_timestamp_sync(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<std::result::Result<(), OracleError>> {
+        match self.store_oracle.installed() {
+            Some(oracle) => {
+                oracle.try_validate_read_timestamp_sync(read_timestamp, is_stale_read, option)
+            }
+            None => self
+                .oracle
+                .try_validate_read_timestamp_sync(read_timestamp, is_stale_read, option),
+        }
+    }
+
     async fn validate_read_timestamp(
         &self,
         read_timestamp: u64,
@@ -187,7 +207,7 @@ async fn store_oracle_parts<PdC: PdClient>(
         safe_point: RwLock::new(None),
     });
     let mut lock_resolver_context = ResolveLocksContext::default();
-    lock_resolver_context.store_oracle = store_oracle;
+    lock_resolver_context.set_store_oracle(store_oracle);
     Ok((read_timestamp_validator, lock_resolver_context))
 }
 
@@ -455,7 +475,7 @@ impl<PdC: PdClient> Client<PdC> {
             super::transaction::TSO_MAX_BACKOFF,
         );
         self.lock_resolver_context
-            .store_oracle
+            .store_oracle()
             .get_timestamp_with_retry(&self.pd, &mut bo)
             .await
     }
@@ -464,14 +484,14 @@ impl<PdC: PdClient> Client<PdC> {
     /// resolution and read validation take timestamps from `oracle` from now
     /// on, those already begun included.
     pub fn set_oracle(&self, oracle: Arc<dyn crate::oracle::Oracle>) {
-        self.lock_resolver_context.store_oracle.set(oracle);
+        self.lock_resolver_context.store_oracle().set(oracle);
     }
 
     /// client-go `KVStore.GetOracle`: the installed oracle, or the store's PD
     /// oracle.
     pub fn get_oracle(&self) -> Arc<dyn crate::oracle::Oracle> {
         self.lock_resolver_context
-            .store_oracle
+            .store_oracle()
             .installed()
             .unwrap_or_else(|| self.read_timestamp_validator.oracle.clone())
     }

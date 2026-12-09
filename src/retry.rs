@@ -706,16 +706,21 @@ impl RetryBackoffer {
         Ok(())
     }
 
-    pub fn check_killed(&self) -> Result<(), RetryError> {
-        let signal = self.variables.killed.load(Ordering::Acquire);
+    #[inline]
+    pub(crate) fn check_variables_killed(variables: &Variables) -> Result<(), RetryError> {
+        let signal = variables.killed.load(Ordering::Acquire);
         if signal != 0 {
             log::info!(signal = signal; "backoff stops because a killed signal is received");
             return Err(QueryInterruptedWithSignalError { signal }.into());
         }
-        if let Some(handler) = &self.variables.kill_signal_handler {
+        if let Some(handler) = &variables.kill_signal_handler {
             handler.handle_signal().map_err(RetryError::KillHandler)?;
         }
         Ok(())
+    }
+
+    pub fn check_killed(&self) -> Result<(), RetryError> {
+        Self::check_variables_killed(&self.variables)
     }
 
     pub fn reset(&mut self) {

@@ -1530,3 +1530,76 @@ fn closed_notify_channels_drop_notifications() {
     let sender = closed_channel::<NotifyMsg>();
     assert!(sender.try_send(NotifyMsg::default()).is_err());
 }
+
+#[test]
+#[serial]
+fn burstable_sync_first_penalty_propagates_to_previously_seen_stores() {
+    let gc = create_test_group_cost_controller();
+    let args = TokenBucketReconfigureArgs {
+        new_fill_rate: 1000.0,
+        new_burst: -1,
+        ..TokenBucketReconfigureArgs::default()
+    };
+    gc.request_unit_tokens
+        .limiter
+        .reconfigure(Instant::now(), args, &[]);
+    gc.update_avg_request_resource_per_sec();
+    assert!(gc.burstable.load(Ordering::SeqCst));
+
+    let req_store1 = TestRequestInfo {
+        store_id: 1,
+        ..TestRequestInfo::default()
+    };
+    let req_store2 = TestRequestInfo {
+        store_id: 2,
+        ..TestRequestInfo::default()
+    };
+    let req_store3 = TestRequestInfo {
+        store_id: 3,
+        ..TestRequestInfo::default()
+    };
+    let resp = TestResponseInfo {
+        read_bytes: 65536,
+        succeed: true,
+        ..TestResponseInfo::default()
+    };
+
+    // Both store 1 and store 2 execute before any penalty is recorded.
+    let (_, p1_init, _, _) = gc
+        .try_on_request_wait_sync(&req_store1)
+        .expect("burstable sync fast path")
+        .unwrap();
+    let (_, p2_init, _, _) = gc
+        .try_on_request_wait_sync(&req_store2)
+        .expect("burstable sync fast path")
+        .unwrap();
+    assert_eq!(p1_init, Consumption::default());
+    assert_eq!(p2_init, Consumption::default());
+
+    // Store 1 completes and records the first non-zero penalty.
+    gc.on_response_impl(&req_store1, &resp).unwrap();
+
+    // Store 1 already accounts for its own consumption, so its penalty is zero.
+    let (_, p1_after, _, _) = gc
+        .try_on_request_wait_sync(&req_store1)
+        .expect("burstable sync fast path")
+        .unwrap();
+    assert_eq!(p1_after, Consumption::default());
+
+    // Store 2 was active before the first penalty, so it must receive store 1's penalty.
+    let (_, p2_after, _, _) = gc
+        .try_on_request_wait_sync(&req_store2)
+        .expect("burstable sync fast path")
+        .unwrap();
+    assert!(
+        p2_after.r_r_u > 0.0,
+        "previously seen store 2 must observe the first penalty: {p2_after:?}"
+    );
+
+    // Store 3 is seen for the first time after the penalty and starts at global_counter.
+    let (_, p3_first, _, _) = gc
+        .try_on_request_wait_sync(&req_store3)
+        .expect("burstable sync fast path")
+        .unwrap();
+    assert_eq!(p3_first, Consumption::default());
+}

@@ -210,65 +210,94 @@ pub enum RunLoopError {
 #[derive(Clone)]
 pub struct Cancellation {
     inner: Arc<CancellationInner>,
-    parent: Option<Arc<Cancellation>>,
 }
 
 #[derive(Default)]
 struct CancellationInner {
     cancelled: AtomicBool,
     notify: Notify,
-    /// Go `context.WithDeadline`'s own deadline.
+    /// Go `context.WithDeadline`'s effective deadline (earliest of own and ancestors).
     deadline: Option<std::time::Instant>,
+    children: Mutex<Vec<std::sync::Weak<CancellationInner>>>,
     // Reproduce cancellation between the state check and suspending a waiter.
     #[cfg(test)]
     before_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Cancellation {
+    fn register_child(&self, child: Arc<CancellationInner>) -> Self {
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            child.cancelled.store(true, Ordering::Release);
+            return Self { inner: child };
+        }
+        let mut children = self.inner.children.lock().unwrap();
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            child.cancelled.store(true, Ordering::Release);
+        } else {
+            if children.len() >= 16 {
+                children.retain(|weak| weak.strong_count() > 0);
+            }
+            children.push(Arc::downgrade(&child));
+        }
+        Self { inner: child }
+    }
+
     /// Creates a child cancellation handle. Cancelling the parent interrupts
     /// the child, while cancelling the child leaves the parent unaffected.
     pub fn child(&self) -> Self {
-        Self {
-            inner: Arc::new(CancellationInner::default()),
-            parent: Some(Arc::new(self.clone())),
-        }
+        self.register_child(Arc::new(CancellationInner {
+            deadline: self.inner.deadline,
+            ..CancellationInner::default()
+        }))
     }
 
     /// Go `context.WithDeadline(parent, deadline)`: a child scope that also
     /// ends once `deadline` passes.
     pub fn with_deadline(&self, deadline: std::time::Instant) -> Self {
-        Self {
-            inner: Arc::new(CancellationInner {
-                deadline: Some(deadline),
-                ..CancellationInner::default()
-            }),
-            parent: Some(Arc::new(self.clone())),
-        }
+        let effective = match self.inner.deadline {
+            Some(parent) => Some(parent.min(deadline)),
+            None => Some(deadline),
+        };
+        self.register_child(Arc::new(CancellationInner {
+            deadline: effective,
+            ..CancellationInner::default()
+        }))
     }
 
     /// Go `ctx.Deadline()`: the earliest deadline of this scope and its
     /// parents.
+    #[inline]
     pub fn deadline(&self) -> Option<std::time::Instant> {
-        let parent = self.parent.as_ref().and_then(|parent| parent.deadline());
-        match (self.inner.deadline, parent) {
-            (Some(own), Some(parent)) => Some(own.min(parent)),
-            (own, parent) => own.or(parent),
-        }
+        self.inner.deadline
     }
 
     /// Cancels current and future waits.
     pub fn cancel(&self) {
-        self.inner.cancelled.store(true, Ordering::Release);
+        if self.inner.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.inner.notify.notify_waiters();
+        let mut pending = std::mem::take(&mut *self.inner.children.lock().unwrap());
+        while let Some(weak) = pending.pop() {
+            if let Some(child) = weak.upgrade() {
+                if !child.cancelled.swap(true, Ordering::AcqRel) {
+                    child.notify.notify_waiters();
+                    let grand = std::mem::take(&mut *child.children.lock().unwrap());
+                    pending.extend(grand);
+                }
+            }
+        }
     }
 
     /// Returns whether the scope ended: cancelled, or past its deadline.
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.err().is_some()
     }
 
     /// Go `ctx.Err()`: `ContextCanceled` once cancelled, else
     /// `ContextDeadlineExceeded` once past the deadline.
+    #[inline]
     pub fn err(&self) -> Option<crate::Error> {
         if self.is_cancel_requested() {
             Some(crate::Error::ContextCanceled)
@@ -282,12 +311,9 @@ impl Cancellation {
         }
     }
 
+    #[inline]
     fn is_cancel_requested(&self) -> bool {
         self.inner.cancelled.load(Ordering::Acquire)
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.is_cancel_requested())
     }
 
     /// Waits for this scope or any parent to be cancelled or to pass its
@@ -305,6 +331,9 @@ impl Cancellation {
     }
 
     async fn cancel_requested(&self) {
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            return;
+        }
         loop {
             // notify_waiters does not retain a permit for a future waiter.
             // Register before checking state so cancellation cannot fall into
@@ -312,7 +341,7 @@ impl Cancellation {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.is_cancel_requested() {
+            if self.inner.cancelled.load(Ordering::Acquire) {
                 return;
             }
             #[cfg(test)]
@@ -322,15 +351,7 @@ impl Cancellation {
                     before_wait();
                 }
             }
-            if let Some(parent) = &self.parent {
-                let parent_cancelled = Box::pin(parent.cancel_requested());
-                tokio::select! {
-                    _ = &mut notified => {}
-                    _ = parent_cancelled => {}
-                }
-            } else {
-                notified.await;
-            }
+            notified.await;
         }
     }
 }
@@ -339,7 +360,6 @@ impl Default for Cancellation {
     fn default() -> Self {
         Self {
             inner: Arc::new(CancellationInner::default()),
-            parent: None,
         }
     }
 }

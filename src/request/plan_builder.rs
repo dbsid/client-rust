@@ -64,6 +64,7 @@ pub struct Targetted;
 impl PlanBuilderPhase for Targetted {}
 
 impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
+    #[inline]
     pub fn new(pd_client: Arc<PdC>, keyspace: Keyspace, mut request: Req) -> Self {
         request.set_api_version(keyspace.api_version());
         request.set_keyspace_id(keyspace.context_keyspace_id());
@@ -73,24 +74,41 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         let v1_response_codec = request
             .key_mode()
             .and_then(|mode| keyspace.v1_response_codec(mode));
+        let execution_details_trace_handler =
+            crate::trace::current_execution_details_trace_handler();
+        let client_span_context = crate::trace::current_client_span_context();
+        let network_traffic_details = crate::traffic::current_network_traffic_details();
+        let trace_context = crate::trace::current_trace_context();
+        let exec_details = crate::util::current_stmt_exec_details();
+        let cold = if execution_details_trace_handler.is_some()
+            || client_span_context.is_some()
+            || network_traffic_details.is_some()
+            || !trace_context.is_empty()
+            || exec_details.is_some()
+            || response_codec.is_some()
+            || v1_response_codec.is_some()
+        {
+            Some(Arc::new(crate::request::plan::DispatchCold {
+                execution_details_trace_handler,
+                client_span_context,
+                network_traffic_details,
+                trace_context,
+                exec_details,
+                response_codec,
+                v1_response_codec,
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
         PlanBuilder {
             pd_client,
             plan: Dispatch {
                 request,
-                request_shard_decorator: None,
-                request_shard_identity: None,
-                decorated_shard_identity: None,
-                request_preparer: None,
+                cold,
                 kv_client: None,
-                request_timeout: None,
-                retry_request_timeout: None,
-                read_timestamp_validation: None,
                 target: String::new(),
-                forwarded_host: String::new(),
-                replica_read_config: ReplicaReadConfig::default(),
-                snapshot_replica_read_base_config: None,
-                snapshot_replica_read_adjuster: None,
-                region_with_leader: None,
+                region_ver_id: None,
                 replica_selector_state: crate::locate::ReplicaSelectorState::default(),
                 store_health: None,
                 record_client_side_slow_score: false,
@@ -98,26 +116,15 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 resource_control_replica_number: 1,
                 resource_control_access_location: crate::kv::AccessLocationType::Unknown,
                 predicted_read_bytes: 0,
-                ru_details: None,
                 store_token_count: None,
                 store_token_store_id: 0,
-                region_request_runtime_stats: None,
                 logical_peer_id: None,
                 logical_store_id: None,
                 request_stale_read: false,
                 request_replica_read: false,
-                interceptor: None,
-                execution_details_trace_handler:
-                    crate::trace::current_execution_details_trace_handler(),
-                client_span_context: crate::trace::current_client_span_context(),
-                trace_context: crate::trace::current_trace_context(),
-                network_traffic_details: crate::traffic::current_network_traffic_details(),
-                exec_details: crate::util::current_stmt_exec_details(),
                 network_stale_read: false,
-                resource_control: None,
-                response_codec,
-                v1_response_codec,
-                last_dispatched_target: None,
+                last_attempt_dispatched: false,
+                last_rpc_duration: Duration::ZERO,
             },
             keyspace_name: None,
             rpc_interceptor: None,
@@ -129,6 +136,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     }
 
     /// Set the TiKV command priority carried by every shard and retry of this request.
+    #[inline]
     pub fn priority(mut self, priority: Priority) -> Self {
         self.plan.request.set_priority_value(priority.to_pb());
         self
@@ -140,7 +148,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     where
         F: Fn(&mut Req) -> Result<()> + Send + Sync + 'static,
     {
-        self.plan.request_preparer = Some(Arc::new(prepare));
+        self.plan.cold_mut().request_preparer = Some(Arc::new(prepare));
         self
     }
 
@@ -152,13 +160,15 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         I: Fn(&Req) -> Vec<Vec<u8>> + Send + Sync + 'static,
         F: Fn(&mut Req) + Send + Sync + 'static,
     {
-        self.plan.request_shard_decorator = Some(Arc::new(decorate));
-        self.plan.request_shard_identity = Some(Arc::new(identity));
+        let cold = self.plan.cold_mut();
+        cold.request_shard_decorator = Some(Arc::new(decorate));
+        cold.request_shard_identity = Some(Arc::new(identity));
         self
     }
 
     /// Set TiKV's cache-fill behavior carried by every shard and retry of
     /// this request.
+    #[inline]
     pub fn not_fill_cache(mut self, not_fill_cache: bool) -> Self {
         self.plan.request.set_not_fill_cache(not_fill_cache);
         self
@@ -166,6 +176,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 
     /// Set TiKV's isolation level carried by every shard and retry of this
     /// request.
+    #[inline]
     pub fn isolation_level(
         mut self,
         isolation_level: crate::proto::kvrpcpb::IsolationLevel,
@@ -176,6 +187,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 
     /// Set TiKV's scheduling task ID carried by every shard and retry of this
     /// request.
+    #[inline]
     pub fn task_id(mut self, task_id: u64) -> Self {
         self.plan.request.set_task_id(task_id);
         self
@@ -183,6 +195,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 
     /// Set the source resource-group tag carried by every shard and retry.
     /// `None` deliberately leaves the protobuf default untouched.
+    #[inline]
     pub fn resource_group_tag(mut self, resource_group_tag: Option<Vec<u8>>) -> Self {
         if let Some(resource_group_tag) = resource_group_tag {
             self.plan.request.set_resource_group_tag(resource_group_tag);
@@ -191,6 +204,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     }
 
     /// Set client-go's request-source attribution on every shard and retry.
+    #[inline]
     pub fn request_source(mut self, request_source: impl Into<String>) -> Self {
         self.plan.request.set_request_source(request_source.into());
         self
@@ -198,10 +212,13 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 
     /// Select replicas for this read using client-go's region selector. The
     /// setting is retained through shard and retry clones; leader is default.
+    #[inline]
     pub fn replica_read(mut self, config: ReplicaReadConfig) -> Self {
         let config = config.for_source_build();
         self.plan.network_stale_read = config.stale_read;
-        self.plan.replica_read_config = config;
+        if config != ReplicaReadConfig::default_const() || self.plan.cold.is_some() {
+            self.plan.cold_mut().replica_read_config = config;
+        }
         self
     }
 
@@ -211,20 +228,38 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         mut self,
         adjuster: Option<crate::ReplicaReadAdjuster>,
     ) -> Self {
-        self.plan.snapshot_replica_read_base_config = adjuster
-            .as_ref()
-            .map(|_| self.plan.replica_read_config.clone());
-        self.plan.snapshot_replica_read_adjuster = adjuster;
+        if let Some(adjuster) = adjuster {
+            let base = Box::new(self.plan.replica_read_config_inner().clone());
+            let cold = self.plan.cold_mut();
+            cold.snapshot_replica_read_base_config = Some(base);
+            cold.snapshot_replica_read_adjuster = Some(adjuster);
+        } else if self.plan.cold.as_deref().is_some_and(|c| {
+            c.snapshot_replica_read_adjuster.is_some()
+                || c.snapshot_replica_read_base_config.is_some()
+        }) {
+            let cold = self.plan.cold_mut();
+            cold.snapshot_replica_read_base_config = None;
+            cold.snapshot_replica_read_adjuster = None;
+        }
         self
     }
 
     /// Attach client-go-compatible physical request runtime statistics.
     /// The collector is shared by every shard and sender retry.
+    #[inline]
     pub fn region_request_runtime_stats(
         mut self,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
     ) -> Self {
-        self.plan.region_request_runtime_stats = stats;
+        if stats.is_some()
+            || self
+                .plan
+                .cold
+                .as_deref()
+                .is_some_and(|c| c.region_request_runtime_stats.is_some())
+        {
+            self.plan.cold_mut().region_request_runtime_stats = stats;
+        }
         self
     }
 
@@ -237,14 +272,16 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     }
 
     /// Override the physical RPC deadline for a non-region request.
+    #[inline]
     pub(crate) fn request_timeout(mut self, timeout: Duration) -> Self {
-        self.plan.request_timeout = Some(timeout);
+        self.plan.cold_mut().request_timeout = Some(timeout);
         self
     }
 
     /// Configure a source snapshot's initial and retry deadlines. The source
     /// uses an optional `SetKVReadTimeout` override only for the initial Get
     /// or BatchGet send; every resend returns to `retry_timeout`.
+    #[inline]
     pub(crate) fn snapshot_read_timeout(
         mut self,
         timeout: Option<Duration>,
@@ -253,13 +290,15 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         let timeout = timeout.unwrap_or(retry_timeout);
         let duration_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         self.plan.request.set_max_execution_duration_ms(duration_ms);
-        self.plan.request_timeout = Some(timeout);
-        self.plan.retry_request_timeout = Some(retry_timeout);
+        let cold = self.plan.cold_mut();
+        cold.request_timeout = Some(timeout);
+        cold.retry_request_timeout = Some(retry_timeout);
         self
     }
 
     /// Validate every physical snapshot read timestamp before dispatch.
     /// `None` preserves the behavior of manually constructed plans.
+    #[inline]
     pub(crate) fn validate_read_timestamp(
         mut self,
         validator: Option<Arc<dyn crate::oracle::ReadTimestampValidator>>,
@@ -267,13 +306,22 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         stale_read: bool,
         txn_scope: String,
     ) -> Self {
-        self.plan.read_timestamp_validation =
-            validator.map(|validator| crate::request::plan::ReadTimestampValidation {
-                validator,
-                read_timestamp,
-                stale_read,
-                option: crate::oracle::OracleOption { txn_scope },
-            });
+        if let Some(validator) = validator {
+            self.plan.cold_mut().read_timestamp_validation =
+                Some(crate::request::plan::ReadTimestampValidation {
+                    validator,
+                    read_timestamp,
+                    stale_read,
+                    option: crate::oracle::OracleOption { txn_scope },
+                });
+        } else if self
+            .plan
+            .cold
+            .as_deref()
+            .is_some_and(|c| c.read_timestamp_validation.is_some())
+        {
+            self.plan.cold_mut().read_timestamp_validation = None;
+        }
         self
     }
 
@@ -305,6 +353,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     }
 
     /// Set the API V2 keyspace name carried by every clone and shard of this request.
+    #[inline]
     pub fn keyspace_name(mut self, keyspace_name: impl AsRef<str>) -> Self {
         self.plan
             .request
@@ -316,6 +365,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// Set an API V2 keyspace name when the client was constructed for a
     /// keyspace. API V1 and API-V2-no-prefix clients intentionally leave it
     /// absent, matching client-go's codec metadata behavior.
+    #[inline]
     pub(crate) fn keyspace_name_option(self, keyspace_name: Option<&str>) -> Self {
         match keyspace_name {
             Some(keyspace_name) => self.keyspace_name(keyspace_name),
@@ -325,8 +375,9 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 
     /// Attach a transaction RPC interceptor to every physical dispatch produced
     /// by this request, including shards and retry clones.
+    #[inline]
     pub fn rpc_interceptor(mut self, interceptor: RpcInterceptorChain) -> Self {
-        self.plan.interceptor = Some(interceptor.clone());
+        self.plan.cold_mut().interceptor = Some(interceptor.clone());
         self.rpc_interceptor = Some(interceptor);
         self
     }
@@ -334,6 +385,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// Assign this request and all of its physical shard/retry clones to a
     /// resource group. Admission only becomes active when a controller is
     /// attached with [`Self::resource_control`].
+    #[inline]
     pub fn resource_group(mut self, resource_group_name: impl AsRef<str>) -> Self {
         self.plan
             .request
@@ -346,14 +398,16 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     ///
     /// The controller runs before normal RPC interceptors, fills TiKV's
     /// penalty and fallback priority, and settles only non-error responses.
+    #[inline]
     pub fn resource_control(mut self, controller: ResourceGroupControllerHandle) -> Self {
-        self.plan.resource_control = Some(controller.clone());
+        self.plan.cold_mut().resource_control = Some(controller.clone());
         self.resource_control = Some(controller);
         self
     }
 
     /// Attach the optional source `tikvrpc.Request.PredictedReadBytes` hint.
     /// PD's resource controller uses it only for eligible coprocessor reads.
+    #[inline]
     pub fn predicted_read_bytes(mut self, predicted_read_bytes: u64) -> Self {
         self.plan.predicted_read_bytes = predicted_read_bytes;
         self
@@ -361,12 +415,14 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 
     /// Attach source-compatible resource-unit accounting to every physical
     /// dispatch produced by this plan.
+    #[inline]
     pub fn ru_details(mut self, ru_details: Arc<crate::RuDetails>) -> Self {
-        self.plan.ru_details = Some(ru_details.clone());
+        self.plan.cold_mut().ru_details = Some(ru_details.clone());
         self.ru_details = Some(ru_details);
         self
     }
 
+    #[inline]
     pub(crate) fn rpc_interceptor_option(self, interceptor: Option<RpcInterceptorChain>) -> Self {
         match interceptor {
             Some(interceptor) => self.rpc_interceptor(interceptor),
@@ -374,6 +430,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         }
     }
 
+    #[inline]
     pub(crate) fn resource_group_option(self, resource_group_name: Option<&str>) -> Self {
         match resource_group_name {
             Some(resource_group_name) => self.resource_group(resource_group_name),
@@ -381,6 +438,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         }
     }
 
+    #[inline]
     pub(crate) fn resource_control_option(
         self,
         controller: Option<ResourceGroupControllerHandle>,
@@ -391,6 +449,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         }
     }
 
+    #[inline]
     pub(crate) fn ru_details_option(self, ru_details: Option<Arc<crate::RuDetails>>) -> Self {
         match ru_details {
             Some(ru_details) => self.ru_details(ru_details),
@@ -402,6 +461,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 impl<PdC: PdClient, P: Plan> PlanBuilder<PdC, P, Targetted> {
     /// Return the built plan, note that this can only be called once the plan
     /// has a target.
+    #[inline]
     pub fn plan(self) -> P {
         self.plan
     }
@@ -446,18 +506,18 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
 
     /// If there is a lock error, resolve the lock and retry the request with
     /// caller-owned resolver state.
+    #[inline]
     pub(crate) fn resolve_lock_with_context(
         self,
         timestamp: Timestamp,
         backoff: Backoff,
         keyspace: Keyspace,
-        mut resolve_locks_context: ResolveLocksContext,
+        resolve_locks_context: ResolveLocksContext,
     ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
     where
         P: Shardable,
         P::Result: HasLocks,
     {
-        resolve_locks_context.request_source = self.plan.request_source().to_owned();
         PlanBuilder {
             pd_client: self.pd_client.clone(),
             plan: ResolveLock {
@@ -465,34 +525,25 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 timestamp,
                 backoff,
                 pd_client: self.pd_client,
-                keyspace,
-                keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
-                resource_control: self.resource_control.clone(),
-                ru_details: self.ru_details.clone(),
-                resolve_locks_context: {
-                    resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
-                    resolve_locks_context.trace_context = crate::trace::current_trace_context();
-                    // client-go's resolver requests take their group from
-                    // the ctx (`ResourceGroupNameFromCtx(bo.GetCtx())`), not
-                    // from the request that met the lock.
-                    resolve_locks_context.resource_group_name =
-                        crate::util::resolver_resource_group_name(
-                            &resolve_locks_context.trace_context,
-                        );
-                    resolve_locks_context.resource_control = self.resource_control.clone();
-                    resolve_locks_context.ru_details = self.ru_details.clone();
-                    resolve_locks_context
-                },
-                read_lock_context: None,
-                snapshot_runtime_stats: None,
+                config: Arc::new(crate::request::plan::ResolveLockConfig {
+                    keyspace,
+                    keyspace_name: self.keyspace_name.clone(),
+                    rpc_interceptor: self.rpc_interceptor.clone(),
+                    resource_group_name: self.resource_group_name.clone(),
+                    resource_control: self.resource_control.clone(),
+                    ru_details: self.ru_details.clone(),
+                    resolve_locks_context,
+                    read_lock_context: None,
+                    snapshot_runtime_stats: None,
+                    response_locks_only: false,
+                    prewrite_lock_conflict: None,
+                    max_timestamp_point_get: false,
+                    pessimistic_lock_wait: None,
+                    lazy_resolver_context: true,
+                    use_plan_resource_group_for_resolver: false,
+                }),
                 snapshot_lock_backoff: None,
-                response_locks_only: false,
-                prewrite_lock_conflict: None,
-                max_timestamp_point_get: false,
                 record_async_batch_get_metric: false,
-                pessimistic_lock_wait: None,
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
@@ -507,6 +558,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
     /// option. The option is scoped to this plan's context clone, so snapshot
     /// and ordinary resolver callers that share the underlying state retain
     /// their exact-key behavior.
+    #[inline]
     pub(crate) fn resolve_lock_with_context_and_pessimistic_region(
         self,
         timestamp: Timestamp,
@@ -522,7 +574,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         resolve_locks_context.pessimistic_region_resolve = true;
         let mut builder =
             self.resolve_lock_with_context(timestamp, backoff, keyspace, resolve_locks_context);
-        builder.plan.pessimistic_lock_wait = check_wait;
+        builder.plan.config_mut().pessimistic_lock_wait = check_wait;
         builder
     }
 
@@ -530,13 +582,14 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
     /// client-go reissues the read with TiKV's resolved/committed-lock hints
     /// instead of waiting for secondary-lock cleanup.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn resolve_lock_for_read(
         self,
         timestamp: Timestamp,
         backoff: Backoff,
         keyspace: Keyspace,
         read_lock_context: ReadLockContext,
-        mut resolve_locks_context: ResolveLocksContext,
+        resolve_locks_context: ResolveLocksContext,
         snapshot_runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
         snapshot_variables: Arc<crate::Variables>,
     ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
@@ -544,8 +597,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         P: Shardable,
         P::Result: HasLocks,
     {
-        resolve_locks_context.request_source = self.plan.request_source().to_owned();
-        resolve_locks_context.trace_context = crate::trace::current_trace_context();
         PlanBuilder {
             pd_client: self.pd_client.clone(),
             plan: ResolveLock {
@@ -553,30 +604,28 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 timestamp,
                 backoff,
                 pd_client: self.pd_client,
-                keyspace,
-                keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
-                resource_control: self.resource_control.clone(),
-                ru_details: self.ru_details.clone(),
-                resolve_locks_context: {
-                    resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
-                    resolve_locks_context.resource_group_name = self.resource_group_name.clone();
-                    resolve_locks_context.resource_control = self.resource_control.clone();
-                    resolve_locks_context.ru_details = self.ru_details.clone();
-                    resolve_locks_context
-                },
-                read_lock_context: Some(read_lock_context),
-                snapshot_lock_backoff: Some(SnapshotLockBackoff::new(
-                    snapshot_runtime_stats.clone(),
+                config: Arc::new(crate::request::plan::ResolveLockConfig {
+                    keyspace,
+                    keyspace_name: self.keyspace_name.clone(),
+                    rpc_interceptor: self.rpc_interceptor.clone(),
+                    resource_group_name: self.resource_group_name.clone(),
+                    resource_control: self.resource_control.clone(),
+                    ru_details: self.ru_details.clone(),
+                    resolve_locks_context,
+                    read_lock_context: Some(read_lock_context),
+                    snapshot_runtime_stats: snapshot_runtime_stats.clone(),
+                    response_locks_only: false,
+                    prewrite_lock_conflict: None,
+                    max_timestamp_point_get: false,
+                    pessimistic_lock_wait: None,
+                    lazy_resolver_context: true,
+                    use_plan_resource_group_for_resolver: true,
+                }),
+                snapshot_lock_backoff: Some(Box::new(SnapshotLockBackoff::new(
+                    snapshot_runtime_stats,
                     snapshot_variables,
-                )),
-                snapshot_runtime_stats,
-                response_locks_only: false,
-                prewrite_lock_conflict: None,
-                max_timestamp_point_get: false,
+                ))),
                 record_async_batch_get_metric: false,
-                pessimistic_lock_wait: None,
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
@@ -595,20 +644,13 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         timestamp: Timestamp,
         backoff: Backoff,
         keyspace: Keyspace,
-        mut resolve_locks_context: ResolveLocksContext,
+        resolve_locks_context: ResolveLocksContext,
         snapshot_variables: Arc<crate::Variables>,
     ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
     where
         P: Shardable,
         P::Result: HasLocks,
     {
-        resolve_locks_context.request_source = self.plan.request_source().to_owned();
-        resolve_locks_context.trace_context = crate::trace::current_trace_context();
-        resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
-        resolve_locks_context.resource_group_name =
-            crate::util::resolver_resource_group_name(&resolve_locks_context.trace_context);
-        resolve_locks_context.resource_control = self.resource_control.clone();
-        resolve_locks_context.ru_details = self.ru_details.clone();
         PlanBuilder {
             pd_client: self.pd_client.clone(),
             plan: ResolveLock {
@@ -616,21 +658,28 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 timestamp,
                 backoff,
                 pd_client: self.pd_client,
-                keyspace,
-                keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
-                resource_control: self.resource_control.clone(),
-                ru_details: self.ru_details.clone(),
-                resolve_locks_context,
-                read_lock_context: None,
-                snapshot_lock_backoff: Some(SnapshotLockBackoff::new(None, snapshot_variables)),
-                snapshot_runtime_stats: None,
-                response_locks_only: true,
-                prewrite_lock_conflict: None,
-                max_timestamp_point_get: false,
+                config: Arc::new(crate::request::plan::ResolveLockConfig {
+                    keyspace,
+                    keyspace_name: self.keyspace_name.clone(),
+                    rpc_interceptor: self.rpc_interceptor.clone(),
+                    resource_group_name: self.resource_group_name.clone(),
+                    resource_control: self.resource_control.clone(),
+                    ru_details: self.ru_details.clone(),
+                    resolve_locks_context,
+                    read_lock_context: None,
+                    snapshot_runtime_stats: None,
+                    response_locks_only: true,
+                    prewrite_lock_conflict: None,
+                    max_timestamp_point_get: false,
+                    pessimistic_lock_wait: None,
+                    lazy_resolver_context: true,
+                    use_plan_resource_group_for_resolver: false,
+                }),
+                snapshot_lock_backoff: Some(Box::new(SnapshotLockBackoff::new(
+                    None,
+                    snapshot_variables,
+                ))),
                 record_async_batch_get_metric: false,
-                pessimistic_lock_wait: None,
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
@@ -653,9 +702,10 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         P::Result: HasLocks + HasNextBatch + HasRegionError + HasKeyErrors,
     {
         let mut ctx = ctx;
-        ctx.trace_context = crate::trace::current_trace_context();
-        if ctx.ru_details.is_none() {
-            ctx.ru_details = self.ru_details.clone();
+        let meta = ctx.meta_mut();
+        meta.trace_context = Some(crate::trace::current_trace_context());
+        if meta.ru_details.is_none() {
+            meta.ru_details = self.ru_details.clone();
         }
         PlanBuilder {
             pd_client: self.pd_client.clone(),
@@ -683,13 +733,14 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
 
     /// Merge the results of a request. Usually used where a request is sent to multiple regions
     /// to combine the responses from each region.
+    #[inline]
     pub fn merge<In, M: Merge<In>>(self, merge: M) -> PlanBuilder<PdC, MergeResponse<P, In, M>, Ph>
     where
         In: Clone + Send + Sync + 'static,
         P: Plan<Result = Vec<Result<In>>>,
     {
         PlanBuilder {
-            pd_client: self.pd_client.clone(),
+            pd_client: self.pd_client,
             plan: MergeResponse {
                 inner: self.plan,
                 merge,
@@ -707,13 +758,14 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
     /// Apply the default processing step to a response (usually only needed if the request is sent
     /// to a single region because post-porcessing can be incorporated in the merge step for
     /// multi-region requests).
+    #[inline]
     pub fn post_process_default(self) -> PlanBuilder<PdC, ProcessResponse<P, DefaultProcessor>, Ph>
     where
         P: Plan,
         DefaultProcessor: Process<P::Result>,
     {
         PlanBuilder {
-            pd_client: self.pd_client.clone(),
+            pd_client: self.pd_client,
             plan: ProcessResponse {
                 inner: self.plan,
                 processor: DefaultProcessor,
@@ -734,7 +786,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         Pr: Process<P::Result>,
     {
         PlanBuilder {
-            pd_client: self.pd_client.clone(),
+            pd_client: self.pd_client,
             plan: ProcessResponse {
                 inner: self.plan,
                 processor,
@@ -756,7 +808,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         P: Plan,
     {
         PlanBuilder {
-            pd_client: self.pd_client.clone(),
+            pd_client: self.pd_client,
             plan: CountLockResolverAction {
                 inner: self.plan,
                 action,
@@ -785,20 +837,24 @@ where
         owner: Arc<tokio::sync::Mutex<RetryBackoffer>>,
     ) -> Self {
         self.plan.snapshot_lock_backoff =
-            Some(crate::request::plan::SnapshotLockBackoff::with_owner(owner));
+            Some(Box::new(crate::request::plan::SnapshotLockBackoff::with_owner(owner)));
         self
     }
 
     /// Apply client-go's latest-version autocommit point-get lock rule.
+    #[inline]
     pub(crate) fn max_timestamp_point_get(mut self, enabled: bool) -> Self {
-        self.plan.max_timestamp_point_get = enabled;
+        if enabled || self.plan.config.max_timestamp_point_get {
+            self.plan.config_mut().max_timestamp_point_get = enabled;
+        }
         self
     }
 
     /// Point Get uses client-go's explicit `resolveLite=true` behavior even
     /// when the lock advertises a transaction size above the global threshold.
+    #[inline]
     pub(crate) fn force_lite_lock_resolution(mut self) -> Self {
-        self.plan.resolve_locks_context.force_lite = true;
+        self.plan.config_mut().resolve_locks_context.force_lite = true;
         self
     }
 
@@ -806,17 +862,19 @@ where
     /// `NoResolvePolicy` rejects every holder, while optimistic prewrite also
     /// rejects a holder newer than the transaction because resolution cannot
     /// make that transaction commit successfully.
+    #[inline]
     pub(crate) fn prewrite_lock_conflict(
         mut self,
         caller_start_ts: u64,
         no_resolve: bool,
         optimistic: bool,
     ) -> Self {
-        self.plan.prewrite_lock_conflict = Some(crate::request::plan::PrewriteLockConflict {
-            caller_start_ts,
-            no_resolve,
-            optimistic,
-        });
+        self.plan.config_mut().prewrite_lock_conflict =
+            Some(crate::request::plan::PrewriteLockConflict {
+                caller_start_ts,
+                no_resolve,
+                optimistic,
+            });
         self
     }
 }
@@ -826,6 +884,7 @@ where
     P::Result: HasKeyErrors + HasRegionError,
 {
     /// Split the request into shards sending a request to the region of each shard.
+    #[inline]
     pub fn retry_multi_region(
         self,
         backoff: Backoff,
@@ -853,6 +912,7 @@ where
 
     /// Retry a snapshot read with the ordinary schedule while optionally
     /// reporting source retry-class sleeps to snapshot runtime statistics.
+    #[inline]
     pub(crate) fn retry_multi_region_with_snapshot_stats(
         mut self,
         backoff: Backoff,
@@ -865,7 +925,12 @@ where
                 .map(|stats| stats.region_request_runtime_stats()),
         );
         let snapshot_backoff = SnapshotRegionBackoff::new(backoff, stats, variables);
-        self.plan.set_snapshot_retry_owner(snapshot_backoff.owner());
+        if let Some(owner) = snapshot_backoff.existing_owner() {
+            self.plan.set_snapshot_retry_owner(owner);
+        } else {
+            self.plan
+                .set_snapshot_retry_owner_cell(snapshot_backoff.owner_cell());
+        }
         self.make_retry_multi_region(snapshot_backoff, false)
     }
 
@@ -893,6 +958,7 @@ where
 
     /// Share one client-go cumulative Backoffer across mutation region retries
     /// and the nested lock-resolution plan.
+    #[inline]
     pub(crate) fn retry_multi_region_with_source_retry_owner(
         mut self,
         legacy_backoff: Backoff,
@@ -915,6 +981,7 @@ where
 
     /// Preserve per-shard pessimistic-lock results while sharing the source
     /// cumulative retry owner across region retries and lock waits.
+    #[inline]
     pub(crate) fn retry_multi_region_preserve_results_with_source_retry_owner(
         mut self,
         legacy_backoff: Backoff,
@@ -1163,6 +1230,7 @@ impl<PdC: PdClient, P: Plan + Shardable> PlanBuilder<PdC, P, NoTarget>
 where
     P::Result: HasKeyErrors,
 {
+    #[inline]
     pub fn preserve_shard(self) -> PlanBuilder<PdC, PreserveShard<P>, NoTarget> {
         PlanBuilder {
             pd_client: self.pd_client.clone(),
@@ -1184,6 +1252,7 @@ impl<PdC: PdClient, P: Plan> PlanBuilder<PdC, P, Targetted>
 where
     P::Result: HasKeyErrors + HasRegionErrors,
 {
+    #[inline]
     pub fn extract_error(self) -> PlanBuilder<PdC, ExtractError<P>, Targetted> {
         PlanBuilder {
             pd_client: self.pd_client,
@@ -1228,7 +1297,9 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
     }
     plan.kv_client = Some(store.client);
     plan.target = store.target;
-    plan.forwarded_host = store.forwarded_host;
+    if !store.forwarded_host.is_empty() {
+        plan.cold_mut().forwarded_host = store.forwarded_host;
+    }
     plan.store_health = store.health_status;
     plan.record_client_side_slow_score = store.record_client_side_slow_score;
     plan.physical_endpoint_type = store.physical_endpoint_type;
@@ -1305,9 +1376,9 @@ mod tests {
         )
         .snapshot_read_timeout(Some(timeout), Duration::from_secs(30));
 
-        assert_eq!(builder.plan.request_timeout, Some(timeout));
+        assert_eq!(builder.plan.request_timeout(), Some(timeout));
         assert_eq!(
-            builder.plan.retry_request_timeout,
+            builder.plan.retry_request_timeout(),
             Some(Duration::from_secs(30))
         );
         assert_eq!(
@@ -1327,9 +1398,9 @@ mod tests {
             kvrpcpb::GetRequest::default(),
         )
         .snapshot_read_timeout(None, Duration::from_secs(30));
-        assert_eq!(disabled.plan.request_timeout, Some(Duration::from_secs(30)));
+        assert_eq!(disabled.plan.request_timeout(), Some(Duration::from_secs(30)));
         assert_eq!(
-            disabled.plan.retry_request_timeout,
+            disabled.plan.retry_request_timeout(),
             Some(Duration::from_secs(30))
         );
         assert_eq!(
@@ -1345,7 +1416,7 @@ mod tests {
 
         let mut retried = builder.plan;
         retried.mark_retry_request();
-        assert_eq!(retried.request_timeout, Some(Duration::from_secs(30)));
+        assert_eq!(retried.request_timeout(), Some(Duration::from_secs(30)));
         assert_eq!(
             retried
                 .request
@@ -1374,7 +1445,7 @@ mod tests {
         .replica_read(requested.clone());
         let expected = requested.for_source_build();
 
-        assert_eq!(builder.plan.replica_read_config, expected);
+        assert_eq!(builder.plan.replica_read_config_inner(), &expected);
         assert_eq!(builder.plan.network_stale_read, expected.stale_read);
     }
 
@@ -1432,7 +1503,7 @@ mod tests {
         .ru_details(details.clone());
 
         assert!(Arc::ptr_eq(
-            builder.plan.ru_details.as_ref().unwrap(),
+            builder.plan.cold.as_deref().unwrap().ru_details.as_ref().unwrap(),
             &details
         ));
     }
@@ -1453,7 +1524,7 @@ mod tests {
         );
 
         assert!(Arc::ptr_eq(
-            builder.plan.ru_details.as_ref().unwrap(),
+            builder.plan.config.ru_details.as_ref().unwrap(),
             &details
         ));
     }
@@ -1478,10 +1549,11 @@ mod tests {
         assert!(
             builder
                 .plan
+                .config
                 .resolve_locks_context
                 .pessimistic_region_resolve
         );
-        assert!(builder.plan.resolve_locks_context.force_lite);
+        assert!(builder.plan.config.resolve_locks_context.force_lite);
         assert!(!shared.pessimistic_region_resolve);
         assert!(!shared.force_lite);
     }
@@ -1501,7 +1573,7 @@ mod tests {
             Keyspace::Disable,
         );
         assert_eq!(
-            builder.plan.resolve_locks_context.request_source,
+            builder.plan.effective_resolve_locks_context().request_source(),
             "external_sql"
         );
     }
@@ -1521,11 +1593,11 @@ mod tests {
         );
         let v1 = PlanBuilder::new(pd, Keyspace::Disable, kvrpcpb::GetRequest::default());
 
-        assert!(numeric_v2.plan.response_codec.is_some());
-        assert!(numeric_v2.plan.v1_response_codec.is_none());
-        assert!(no_prefix.plan.response_codec.is_none());
-        assert!(no_prefix.plan.v1_response_codec.is_none());
-        assert!(v1.plan.response_codec.is_none());
-        assert!(v1.plan.v1_response_codec.is_some());
+        assert!(numeric_v2.plan.response_codec_ref().is_some());
+        assert!(numeric_v2.plan.v1_response_codec_ref().is_none());
+        assert!(no_prefix.plan.response_codec_ref().is_none());
+        assert!(no_prefix.plan.v1_response_codec_ref().is_none());
+        assert!(v1.plan.response_codec_ref().is_none());
+        assert!(v1.plan.v1_response_codec_ref().is_some());
     }
 }

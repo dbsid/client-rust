@@ -1453,6 +1453,13 @@ pub trait KvClient {
         self.dispatch(req).await
     }
 
+    /// Returns `true` when [`Self::dispatch_with_timeout`] and
+    /// [`Self::dispatch_with_timeout_and_forwarded_host`] natively enforce the
+    /// caller-supplied `timeout` duration.
+    fn enforces_dispatch_timeout(&self) -> bool {
+        false
+    }
+
     /// Dispatches through a physical store while asking it to forward to the
     /// logical target. Generic clients retain direct dispatch by default.
     async fn dispatch_with_forwarded_host(
@@ -1474,6 +1481,19 @@ pub trait KvClient {
             Some(_) => self.dispatch_with_timeout(req, timeout).await,
             None => self.dispatch_with_forwarded_host(req, forwarded_host).await,
         }
+    }
+
+    /// Forwarding variant reusing the caller's `started_at` timestamp so
+    /// transport metrics, batch stage telemetry, and deadlines share one clock read.
+    async fn dispatch_with_timeout_and_forwarded_host_at(
+        &self,
+        req: &dyn Request,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+        _started_at: Instant,
+    ) -> Result<Box<dyn Any>> {
+        self.dispatch_with_timeout_and_forwarded_host(req, timeout, forwarded_host)
+            .await
     }
 
     /// Installs the source `ClientEventListener` for this concrete transport.
@@ -1860,28 +1880,44 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        if let Some(owner) = crate::async_util::background_rpc_cancellation() {
-            if owner.is_cancelled() {
-                return Err(Error::ContextCanceled);
-            }
-            return Box::pin(async move {
-                let dispatch = self.dispatch_without_bg_cancel(request, timeout, forwarded_host);
-                tokio::select! {
-                    _ = owner.cancelled() => Err(Error::ContextCanceled),
-                    result = dispatch => result,
-                }
-            })
-            .await;
-        }
-        self.dispatch_without_bg_cancel(request, timeout, forwarded_host)
-            .await
+        self.dispatch_with_timeout_and_forwarded_host_at(
+            request,
+            timeout,
+            forwarded_host,
+            Instant::now(),
+        )
+        .await
     }
 
-    async fn dispatch_without_bg_cancel(
+    pub(crate) async fn dispatch_with_timeout_and_forwarded_host_at(
         &self,
         request: &dyn Request,
         timeout: Option<Duration>,
         forwarded_host: &str,
+        started_at: Instant,
+    ) -> Result<Box<dyn Any>> {
+        if let Some(owner) = crate::async_util::background_rpc_cancellation() {
+            if owner.is_cancelled() {
+                return Err(Error::ContextCanceled);
+            }
+            let dispatch =
+                self.dispatch_without_bg_cancel_at(request, timeout, forwarded_host, started_at);
+            return tokio::select! {
+                biased;
+                result = dispatch => result,
+                _ = owner.cancelled() => Err(Error::ContextCanceled),
+            };
+        }
+        self.dispatch_without_bg_cancel_at(request, timeout, forwarded_host, started_at)
+            .await
+    }
+
+    async fn dispatch_without_bg_cancel_at(
+        &self,
+        request: &dyn Request,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+        started_at: Instant,
     ) -> Result<Box<dyn Any>> {
         if let Some((key, request)) = resolve_lock_collapse_request(request) {
             return Box::pin(self.dispatch_collapsed_resolve_lock(
@@ -1897,7 +1933,7 @@ impl KvRpcClient {
         {
             return send.await;
         }
-        self.dispatch_uncollapsed(request, timeout, forwarded_host)
+        self.dispatch_uncollapsed_at(request, timeout, forwarded_host, started_at)
             .await
     }
 
@@ -1971,6 +2007,17 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
+        self.dispatch_uncollapsed_at(request, timeout, forwarded_host, Instant::now())
+            .await
+    }
+
+    async fn dispatch_uncollapsed_at(
+        &self,
+        request: &dyn Request,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+        started_at: Instant,
+    ) -> Result<Box<dyn Any>> {
         // client-go `RPCClient.sendRequest` opens this span under the ctx span;
         // the batch receive log and the TiKV execution-detail spans hang under it.
         crate::trace::client_span_named(
@@ -1988,7 +2035,7 @@ impl KvRpcClient {
                 };
                 format!("rpcClient.{method}, region ID: {region_id}, type: {command}").into()
             },
-            self.send_request(request, timeout, forwarded_host),
+            self.send_request_at(request, timeout, forwarded_host, started_at),
         )
         .await
     }
@@ -2088,11 +2135,12 @@ impl KvRpcClient {
         result
     }
 
-    async fn send_request(
+    async fn send_request_at(
         &self,
         request: &dyn Request,
         timeout: Option<Duration>,
         forwarded_host: &str,
+        started_at: Instant,
     ) -> Result<Box<dyn Any>> {
         if let Some(connection) = self.connection.load().as_deref() {
             if connection.closed.load(Ordering::Acquire) {
@@ -2102,7 +2150,6 @@ impl KvRpcClient {
             }
         }
         let store_metrics = self.store_metrics(request);
-        let started_at = Instant::now();
         if let Some(debug_req) = request
             .as_any()
             .downcast_ref::<crate::proto::debugpb::GetRegionPropertiesRequest>()
@@ -2132,7 +2179,7 @@ impl KvRpcClient {
         });
         if let Some((worker, submit_result)) = batch_submit {
             let timeout = timeout.unwrap_or(self.timeout);
-            let deadline = tokio::time::Instant::now() + timeout;
+            let deadline = tokio::time::Instant::from_std(started_at) + timeout;
             let mut submission = match submit_result {
                 Ok(submission) => submission,
                 Err((entry, submission)) => {
@@ -2255,6 +2302,10 @@ impl KvClient for KvRpcClient {
         KvRpcClient::dispatch_with_forwarded_host(self, request, forwarded_host).await
     }
 
+    fn enforces_dispatch_timeout(&self) -> bool {
+        true
+    }
+
     async fn dispatch_with_timeout(
         &self,
         request: &dyn Request,
@@ -2274,6 +2325,23 @@ impl KvClient for KvRpcClient {
             request,
             timeout,
             forwarded_host,
+        )
+        .await
+    }
+
+    async fn dispatch_with_timeout_and_forwarded_host_at(
+        &self,
+        request: &dyn Request,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+        started_at: Instant,
+    ) -> Result<Box<dyn Any>> {
+        KvRpcClient::dispatch_with_timeout_and_forwarded_host_at(
+            self,
+            request,
+            timeout,
+            forwarded_host,
+            started_at,
         )
         .await
     }

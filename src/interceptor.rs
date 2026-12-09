@@ -10,6 +10,7 @@
 use std::any::Any;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 
@@ -18,6 +19,15 @@ use crate::Result;
 
 /// Result produced by a transport dispatch before it is decoded for its typed request.
 pub type RpcDispatchResult = Result<Box<dyn Any>>;
+
+/// Deadline override returned by a fast-dispatchable [`RpcInterceptor`].
+#[derive(Clone, Copy)]
+pub struct RpcTimeoutOverride {
+    /// Maximum remaining duration permitted for the physical RPC attempt.
+    pub timeout: Duration,
+    /// Error constructor used if this deadline fires before the transport timeout.
+    pub on_timeout: fn() -> crate::Error,
+}
 
 /// The remaining RPC dispatch in an interceptor chain.
 ///
@@ -59,6 +69,29 @@ pub trait RpcInterceptor: Send + Sync + RpcInterceptorAny {
     /// (for example, an observability counter whose global switch is disabled).
     fn is_passthrough(&self) -> bool {
         false
+    }
+
+    /// Returns `true` when this interceptor can run on the allocation-free
+    /// dispatch path via [`Self::timeout_override`] and [`Self::observe_response`]
+    /// instead of boxing a continuation closure in [`Self::wrap`].
+    fn can_fast_dispatch(&self) -> bool {
+        self.is_passthrough()
+    }
+
+    /// Optional pre-dispatch deadline or cancellation check for fast-dispatchable
+    /// interceptors. `Some(Err(err))` short-circuits before transport; `Some(Ok(o))`
+    /// bounds the transport attempt to `o.timeout`.
+    fn timeout_override(&self) -> Option<Result<RpcTimeoutOverride>> {
+        None
+    }
+
+    /// Post-dispatch observation hook for fast-dispatchable interceptors.
+    fn observe_response(
+        &self,
+        _request: &dyn Request,
+        _elapsed: Duration,
+        _result: &RpcDispatchResult,
+    ) {
     }
 
     /// Run this interceptor around `next`.
@@ -210,8 +243,62 @@ pub fn get_rpc_interceptor_from_ctx(
 /// and returns after it. Names are unique; linking a duplicate replaces its
 /// earlier entry. Linking another chain flattens it.
 #[derive(Clone, Default)]
+enum InterceptorSlots {
+    #[default]
+    Empty,
+    One(RpcInterceptorHandle),
+    Two([RpcInterceptorHandle; 2]),
+    Many(Arc<Vec<RpcInterceptorHandle>>),
+}
+
+impl InterceptorSlots {
+    #[inline]
+    fn as_slice(&self) -> &[RpcInterceptorHandle] {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Two(items) => items.as_slice(),
+            Self::Many(items) => items.as_slice(),
+        }
+    }
+
+    fn push_unique(&mut self, interceptor: RpcInterceptorHandle) {
+        let name = interceptor.name();
+        match std::mem::take(self) {
+            Self::Empty => {
+                *self = Self::One(interceptor);
+            }
+            Self::One(first) => {
+                if first.name() == name {
+                    *self = Self::One(interceptor);
+                } else {
+                    *self = Self::Two([first, interceptor]);
+                }
+            }
+            Self::Two([first, second]) => {
+                if first.name() == name {
+                    *self = Self::Two([second, interceptor]);
+                } else if second.name() == name {
+                    *self = Self::Two([first, interceptor]);
+                } else {
+                    *self = Self::Many(Arc::new(vec![first, second, interceptor]));
+                }
+            }
+            Self::Many(mut items) => {
+                let vec = Arc::make_mut(&mut items);
+                if let Some(index) = vec.iter().position(|existing| existing.name() == name) {
+                    vec.remove(index);
+                }
+                vec.push(interceptor);
+                *self = Self::Many(items);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct RpcInterceptorChain {
-    interceptors: Vec<RpcInterceptorHandle>,
+    interceptors: InterceptorSlots,
 }
 
 impl RpcInterceptorChain {
@@ -221,45 +308,117 @@ impl RpcInterceptorChain {
     }
 
     /// Number of linked interceptors.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.interceptors.len()
+        self.interceptors.as_slice().len()
     }
 
     /// Whether this chain has no interceptors.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.interceptors.is_empty()
+        matches!(self.interceptors, InterceptorSlots::Empty)
+    }
+
+    #[inline]
+    pub(crate) fn contains_name(&self, name: &str) -> bool {
+        self.interceptors
+            .as_slice()
+            .iter()
+            .any(|existing| existing.name() == name)
     }
 
     /// Whether every linked interceptor is currently a pass-through no-op.
     pub fn is_passthrough(&self) -> bool {
-        self.interceptors.iter().all(|interceptor| interceptor.is_passthrough())
+        self.is_passthrough_excluding(None)
+    }
+
+    pub(crate) fn is_passthrough_excluding(&self, shadow: Option<&Self>) -> bool {
+        self.interceptors.as_slice().iter().all(|interceptor| {
+            shadow.is_some_and(|s| s.contains_name(interceptor.name()))
+                || interceptor.is_passthrough()
+        })
+    }
+
+    /// Whether every linked interceptor supports the allocation-free dispatch path.
+    pub fn can_fast_dispatch(&self) -> bool {
+        self.can_fast_dispatch_excluding(None)
+    }
+
+    pub(crate) fn can_fast_dispatch_excluding(&self, shadow: Option<&Self>) -> bool {
+        self.interceptors.as_slice().iter().all(|interceptor| {
+            shadow.is_some_and(|s| s.contains_name(interceptor.name()))
+                || interceptor.can_fast_dispatch()
+        })
+    }
+
+    /// Evaluates pre-dispatch deadline/cancellation overrides in link order.
+    pub(crate) fn timeout_override(&self) -> Result<Option<RpcTimeoutOverride>> {
+        self.timeout_override_excluding(None)
+    }
+
+    pub(crate) fn timeout_override_excluding(
+        &self,
+        shadow: Option<&Self>,
+    ) -> Result<Option<RpcTimeoutOverride>> {
+        let mut selected: Option<RpcTimeoutOverride> = None;
+        for interceptor in self.interceptors.as_slice() {
+            if shadow.is_some_and(|s| s.contains_name(interceptor.name())) {
+                continue;
+            }
+            if let Some(res) = interceptor.timeout_override() {
+                let candidate = res?;
+                selected = Some(match selected {
+                    Some(current) if current.timeout <= candidate.timeout => current,
+                    _ => candidate,
+                });
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Runs post-dispatch observation hooks in reverse link order (matching `wrap`).
+    pub(crate) fn observe_response(
+        &self,
+        request: &dyn Request,
+        elapsed: Duration,
+        result: &RpcDispatchResult,
+    ) {
+        self.observe_response_excluding(None, request, elapsed, result);
+    }
+
+    pub(crate) fn observe_response_excluding(
+        &self,
+        shadow: Option<&Self>,
+        request: &dyn Request,
+        elapsed: Duration,
+        result: &RpcDispatchResult,
+    ) {
+        for interceptor in self.interceptors.as_slice().iter().rev() {
+            if shadow.is_some_and(|s| s.contains_name(interceptor.name())) {
+                continue;
+            }
+            interceptor.observe_response(request, elapsed, result);
+        }
     }
 
     /// Link an interceptor, replacing a prior interceptor with the same name.
     pub fn link(&mut self, interceptor: RpcInterceptorHandle) -> &mut Self {
         if let Some(chain) = interceptor.as_any().downcast_ref::<RpcInterceptorChain>() {
-            for interceptor in chain.interceptors.iter().cloned() {
+            for interceptor in chain.interceptors.as_slice().iter().cloned() {
                 self.link(interceptor);
             }
             return self;
         }
-        if let Some(index) = self
-            .interceptors
-            .iter()
-            .position(|existing| existing.name() == interceptor.name())
-        {
-            self.interceptors.remove(index);
-        }
-        self.interceptors.push(interceptor);
+        self.interceptors.push_unique(interceptor);
         self
     }
 
     /// Whether every interceptor of `other` is already linked here (the same
     /// handle), so linking `other` would change nothing.
     pub(crate) fn contains_all(&self, other: &Self) -> bool {
-        other.interceptors.iter().all(|wanted| {
-            self.interceptors
-                .iter()
+        let mine = self.interceptors.as_slice();
+        other.interceptors.as_slice().iter().all(|wanted| {
+            mine.iter()
                 .any(|existing| Arc::ptr_eq(existing, wanted))
         })
     }
@@ -286,7 +445,7 @@ impl RpcInterceptorChain {
         request: &'a dyn Request,
         next: RpcNext<'a>,
     ) -> BoxFuture<'a, RpcDispatchResult> {
-        Self::dispatch_from(&self.interceptors, target, request, next)
+        Self::dispatch_from(self.interceptors.as_slice(), target, request, next)
     }
 }
 
@@ -301,6 +460,27 @@ impl RpcInterceptor for RpcInterceptorChain {
 
     fn is_passthrough(&self) -> bool {
         RpcInterceptorChain::is_passthrough(self)
+    }
+
+    fn can_fast_dispatch(&self) -> bool {
+        RpcInterceptorChain::can_fast_dispatch(self)
+    }
+
+    fn timeout_override(&self) -> Option<Result<RpcTimeoutOverride>> {
+        match RpcInterceptorChain::timeout_override(self) {
+            Ok(Some(override_timeout)) => Some(Ok(override_timeout)),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    fn observe_response(
+        &self,
+        request: &dyn Request,
+        elapsed: Duration,
+        result: &RpcDispatchResult,
+    ) {
+        RpcInterceptorChain::observe_response(self, request, elapsed, result);
     }
 
     fn wrap<'a>(

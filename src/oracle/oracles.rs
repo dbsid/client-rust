@@ -630,6 +630,43 @@ impl TimestampFuture for PdFuture {
 
 #[async_trait]
 impl ReadTimestampValidator for PdOracle {
+    fn try_validate_read_timestamp_sync(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        if !ENABLE_TS_VALIDATION.load(Ordering::Acquire) {
+            return Some(Ok(()));
+        }
+        if read_timestamp >= i64::MAX as u64 && read_timestamp < u64::MAX {
+            return Some(Err(Box::new(PdOracleError::InvalidReadTimestamp(
+                read_timestamp,
+            ))));
+        }
+        if read_timestamp == u64::MAX {
+            if is_stale_read {
+                return Some(Err(Box::new(super::LatestStaleReadError)));
+            }
+            return Some(Ok(()));
+        }
+        let scope = Self::scope(option);
+        let last = self.last_timestamp(scope)?;
+        if read_timestamp > last.timestamp {
+            return None;
+        }
+        if is_stale_read {
+            if let Ok(estimated_current) = Self::stale_timestamp_from_last(last, 0) {
+                self.adjust_update_interval_for_staleness(
+                    read_timestamp,
+                    estimated_current,
+                    SystemTime::now(),
+                );
+            }
+        }
+        Some(Ok(()))
+    }
+
     async fn validate_read_timestamp(
         &self,
         read_timestamp: u64,

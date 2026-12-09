@@ -86,6 +86,35 @@ pub(crate) struct GroupCostMu {
     pub(crate) consumption: Consumption,
     pub(crate) store_counter: HashMap<u64, Consumption>,
     pub(crate) global_counter: Consumption,
+    pub(crate) has_penalty: bool,
+    pub(crate) seen_stores: Vec<u64>,
+}
+
+impl GroupCostMu {
+    fn take_request_penalty(&mut self, store_id: u64) -> Consumption {
+        if !self.has_penalty {
+            if !self.seen_stores.contains(&store_id) {
+                if self.seen_stores.len() < 32 {
+                    self.seen_stores.push(store_id);
+                } else {
+                    self.store_counter.entry(store_id).or_default();
+                }
+            }
+            return Consumption::default();
+        }
+        let mut penalty = Consumption::default();
+        if let Some(store_counter) = self.store_counter.get_mut(&store_id) {
+            if *store_counter != self.global_counter {
+                penalty = self.global_counter.clone();
+                sub(Some(&mut penalty), Some(store_counter));
+                *store_counter = self.global_counter.clone();
+            }
+        } else {
+            self.store_counter
+                .insert(store_id, self.global_counter.clone());
+        }
+        penalty
+    }
 }
 
 /// Go `groupCostController.run`.
@@ -785,18 +814,7 @@ impl GroupCostController {
             let mut mu = lock(&self.mu);
             let mu = &mut *mu;
             add(Some(&mut mu.consumption), Some(reported_delta.as_ref()));
-            let mut penalty = Consumption::default();
-            let store_id = info.store_id();
-            if let Some(store_counter) = mu.store_counter.get_mut(&store_id) {
-                if *store_counter != mu.global_counter {
-                    penalty = mu.global_counter.clone();
-                    sub(Some(&mut penalty), Some(store_counter));
-                    *store_counter = mu.global_counter.clone();
-                }
-            } else {
-                mu.store_counter.insert(store_id, mu.global_counter.clone());
-            }
-            penalty
+            mu.take_request_penalty(info.store_id())
         };
         Some(Ok((
             delta,
@@ -881,21 +899,10 @@ impl GroupCostController {
             let mut mu = lock(&self.mu);
             let mu = &mut *mu;
             // The penalty of the store.
-            let mut penalty = Consumption::default();
-            let store_id = info.store_id();
             // Resetting on success would let concurrent requests piggyback a
             // large delta and inflate the penalty; failures are rare, so the
             // counter is reset here.
-            if let Some(store_counter) = mu.store_counter.get_mut(&store_id) {
-                if *store_counter != mu.global_counter {
-                    penalty = mu.global_counter.clone();
-                    sub(Some(&mut penalty), Some(store_counter));
-                    *store_counter = mu.global_counter.clone();
-                }
-            } else {
-                mu.store_counter.insert(store_id, mu.global_counter.clone());
-            }
-            penalty
+            mu.take_request_penalty(info.store_id())
         };
 
         Ok((delta, penalty, wait_duration, self.get_meta().priority))
@@ -1023,8 +1030,16 @@ impl GroupCostController {
         let mut mu = lock(&self.mu);
         let mu = &mut *mu;
         add(Some(&mut mu.consumption), Some(reported_delta));
-        add(mu.store_counter.get_mut(&req.store_id()), Some(count));
-        add(Some(&mut mu.global_counter), Some(count));
+        if *count != Consumption::default() {
+            if !mu.has_penalty {
+                mu.has_penalty = true;
+                for seen_id in mu.seen_stores.drain(..) {
+                    mu.store_counter.entry(seen_id).or_default();
+                }
+            }
+            add(mu.store_counter.get_mut(&req.store_id()), Some(count));
+            add(Some(&mut mu.global_counter), Some(count));
+        }
     }
 
     pub(crate) fn add_ru_consumption(&self, consumption: Option<&Consumption>) {

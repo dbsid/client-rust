@@ -41,6 +41,17 @@ pub trait TimestampFuture: Send + Sync {
 /// Validates whether a timestamp is safe to use for a read.
 #[async_trait]
 pub trait ReadTimestampValidator: Send + Sync {
+    /// Synchronous fast path for [`Self::validate_read_timestamp`] when the
+    /// check can be answered from local state without an async PD call.
+    fn try_validate_read_timestamp_sync(
+        &self,
+        _read_timestamp: u64,
+        _is_stale_read: bool,
+        _option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        None
+    }
+
     /// Check only timestamp-oracle safety; this does not check GC safepoints.
     async fn validate_read_timestamp(
         &self,

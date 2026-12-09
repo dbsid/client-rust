@@ -16,21 +16,59 @@ use prometheus::{Counter, CounterVec};
 
 use crate::Result;
 
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl std::hash::Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+#[derive(Default)]
+struct IdentityU64BuildHasher;
+
+impl std::hash::BuildHasher for IdentityU64BuildHasher {
+    type Hasher = IdentityU64Hasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityU64Hasher(0)
+    }
+}
+
 struct ResolvedSeries<T> {
     generation: u64,
-    by_hash: std::collections::HashMap<u64, Vec<(&'static str, Box<[String]>, T)>>,
+    by_hash: std::collections::HashMap<
+        u64,
+        Vec<(&'static str, Box<[String]>, T)>,
+        IdentityU64BuildHasher,
+    >,
 }
 
 impl<T> Default for ResolvedSeries<T> {
     fn default() -> Self {
         Self {
             generation: 0,
-            by_hash: std::collections::HashMap::new(),
+            by_hash: std::collections::HashMap::with_hasher(IdentityU64BuildHasher),
         }
     }
 }
 
 impl<T> ResolvedSeries<T> {
+    #[inline]
     fn hash_key(vector: &'static str, values: &[&str]) -> u64 {
         // Fast FNV-1a 64-bit hash over static metric name and label values.
         let mut h: u64 = 0xcbf29ce484222325;
@@ -48,9 +86,22 @@ impl<T> ResolvedSeries<T> {
             h ^= 0xfe;
             h = h.wrapping_mul(0x100000001b3);
         }
+        // Final avalanche mix for strong hashbrown table distribution.
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51afd7ed558ccd);
+        h ^= h >> 33;
         h
     }
 
+    #[inline]
+    fn labels_match(name: &'static str, labels: &[String], vector: &'static str, values: &[&str]) -> bool {
+        if !(std::ptr::eq(name, vector) || name == vector) || labels.len() != values.len() {
+            return false;
+        }
+        labels.iter().zip(values.iter()).all(|(a, b)| a.as_str() == *b)
+    }
+
+    #[inline]
     fn with_or_resolve<R>(
         &mut self,
         vector: &'static str,
@@ -64,15 +115,17 @@ impl<T> ResolvedSeries<T> {
             self.generation = generation;
         }
         let hash = Self::hash_key(vector, values);
-        let bucket = self.by_hash.entry(hash).or_default();
-        if let Some((_, _, series)) = bucket.iter().find(|(name, labels, _)| {
-            *name == vector && labels.iter().map(String::as_str).eq(values.iter().copied())
-        }) {
-            return use_series(series);
+        if let Some(bucket) = self.by_hash.get(&hash) {
+            if let Some((_, _, series)) = bucket
+                .iter()
+                .find(|(name, labels, _)| Self::labels_match(name, labels, vector, values))
+            {
+                return use_series(series);
+            }
         }
         let series = resolve();
         let out = use_series(&series);
-        bucket.push((
+        self.by_hash.entry(hash).or_default().push((
             vector,
             values.iter().map(|value| (*value).to_owned()).collect(),
             series,
@@ -1252,9 +1305,10 @@ pub(crate) struct StoreRpcMetrics {
     send_request: RpcMetrics,
     /// client-go `rpcSrcLatSum`, by request source.
     by_source: arc_swap::ArcSwap<std::collections::HashMap<String, Arc<RpcMetrics>>>,
-    /// Fast caches for the two hottest request sources to avoid ArcSwap+HashMap lookup.
-    source_empty: std::sync::OnceLock<Arc<RpcMetrics>>,
-    source_external_oltp: std::sync::OnceLock<Arc<RpcMetrics>>,
+    /// Lock-free inline fast cache for the first 8 observed request sources,
+    /// avoiding ArcSwap + HashMap + Arc refcount churn on hot SQL sources
+    /// (`external_Select`, `external_Update`, `external_Insert`, etc.).
+    source_fast: [std::sync::OnceLock<(Box<str>, Arc<RpcMetrics>)>; 8],
     /// client-go `rpcNetLatExternal` and `rpcNetLatInternal`.
     net_latency_external: crate::metrics::ClientGoObserver,
     net_latency_internal: crate::metrics::ClientGoObserver,
@@ -1267,8 +1321,7 @@ impl StoreRpcMetrics {
             store_id,
             send_request: RpcMetrics::new(&TIKV_SEND_REQUEST_DURATION, store.clone(), None),
             by_source: arc_swap::ArcSwap::from_pointee(std::collections::HashMap::new()),
-            source_empty: std::sync::OnceLock::new(),
-            source_external_oltp: std::sync::OnceLock::new(),
+            source_fast: std::array::from_fn(|_| std::sync::OnceLock::new()),
             net_latency_external: TIKV_RPC_NET_LATENCY.with_label_values(&[&store, "false"]),
             net_latency_internal: TIKV_RPC_NET_LATENCY.with_label_values(&[&store, "true"]),
         }
@@ -1296,17 +1349,25 @@ impl StoreRpcMetrics {
         let seconds = duration_to_sec(latency);
 
         self.send_request.observe(command, stale, internal, seconds);
-        if source.is_empty() {
-            let m = self
-                .source_empty
-                .get_or_init(|| self.source_metrics(""));
-            m.observe(command, stale, internal, seconds);
-        } else if source == "external_oltp" {
-            let m = self
-                .source_external_oltp
-                .get_or_init(|| self.source_metrics("external_oltp"));
-            m.observe(command, stale, internal, seconds);
-        } else {
+        let mut observed = false;
+        for slot in &self.source_fast {
+            if let Some((cached_source, m)) = slot.get() {
+                if cached_source.as_ref() == source {
+                    m.observe(command, stale, internal, seconds);
+                    observed = true;
+                    break;
+                }
+            } else {
+                let (cached_source, m) =
+                    slot.get_or_init(|| (Box::<str>::from(source), self.source_metrics(source)));
+                if cached_source.as_ref() == source {
+                    m.observe(command, stale, internal, seconds);
+                    observed = true;
+                    break;
+                }
+            }
+        }
+        if !observed {
             self.source_metrics(source)
                 .observe(command, stale, internal, seconds);
         }

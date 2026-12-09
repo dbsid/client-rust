@@ -35,6 +35,22 @@ pub fn eval_failpoint<R>(
 /// a task is a runtime worker, and enough of those stall every future on
 /// the runtime, PD timestamps included. So a paused failpoint parks the
 /// calling task until it is changed, then evaluates.
+#[cold]
+#[inline(never)]
+fn wait_for_paused_failpoint_slow(
+    name: String,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        while fail::list()
+            .iter()
+            .any(|(point, actions)| *point == name && actions == "pause")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+}
+
+#[inline]
 pub async fn eval_failpoint_async<R>(
     name: &str,
     action: impl FnOnce(Option<String>) -> R,
@@ -42,11 +58,14 @@ pub async fn eval_failpoint_async<R>(
     if !FAILPOINTS_ENABLED.load(Ordering::Acquire) {
         return Err(FailpointsDisabled);
     }
-    let name = format!("{FAILPOINT_PREFIX}{name}");
-    while fail::list().iter().any(|(point, actions)| *point == name && actions == "pause") {
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    let full_name = format!("{FAILPOINT_PREFIX}{name}");
+    if fail::list()
+        .iter()
+        .any(|(point, actions)| *point == full_name && actions == "pause")
+    {
+        wait_for_paused_failpoint_slow(full_name.clone()).await;
     }
-    Ok(fail::eval(&name, action))
+    Ok(fail::eval(&full_name, action))
 }
 
 /// A failpoint's value as client-go's `EvalFailpoint` returns it.
