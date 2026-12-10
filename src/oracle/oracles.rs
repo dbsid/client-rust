@@ -646,6 +646,45 @@ impl TimestampFuture for PdFuture {
 
 #[async_trait]
 impl ReadTimestampValidator for PdOracle {
+    fn try_validate_read_timestamp_sync(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        if !ENABLE_TS_VALIDATION.load(Ordering::Acquire) {
+            return Some(Ok(()));
+        }
+        if read_timestamp >= i64::MAX as u64 && read_timestamp < u64::MAX {
+            return Some(Err(Box::new(PdOracleError::InvalidReadTimestamp(
+                read_timestamp,
+            ))));
+        }
+        if read_timestamp == u64::MAX {
+            if is_stale_read {
+                return Some(Err(Box::new(super::LatestStaleReadError)));
+            }
+            return Some(Ok(()));
+        }
+        if is_stale_read {
+            return None;
+        }
+        let scope = Self::scope(option);
+        if scope == super::GLOBAL_TXN_SCOPE {
+            let global_last = self.state.global_last_ts.load(Ordering::Acquire);
+            if global_last > 0 && read_timestamp <= global_last {
+                return Some(Ok(()));
+            }
+        }
+        if self
+            .last_timestamp(scope)
+            .is_some_and(|last| read_timestamp <= last.timestamp)
+        {
+            return Some(Ok(()));
+        }
+        None
+    }
+
     async fn validate_read_timestamp(
         &self,
         read_timestamp: u64,
@@ -947,6 +986,15 @@ impl ReadTimestampValidator for LocalOracle {
         _option: &OracleOption,
     ) -> OracleResult<()> {
         Ok(())
+    }
+
+    fn try_validate_read_timestamp_sync(
+        &self,
+        _read_timestamp: u64,
+        _is_stale_read: bool,
+        _option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        Some(Ok(()))
     }
 }
 
