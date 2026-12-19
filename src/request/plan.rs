@@ -1681,7 +1681,6 @@ enum SendReqOutcome<T> {
     },
 }
 
-#[allow(private_bounds)]
 /// A request's first send, made by its caller before any retry state
 /// existed (client-go `KVSnapshot.get`'s loop on its first pass): the
 /// replica it was sent to and what came back. The sender takes it up where
@@ -1704,6 +1703,7 @@ enum ShardFirst<T> {
     NotSent,
 }
 
+#[allow(private_bounds)]
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> RetryableMultiRegion<P, PdC, R>
 where
     P::Result: HasKeyErrors + HasRegionError,
