@@ -1827,10 +1827,14 @@ mod tests {
         };
         assert_eq!(sorted(sharded.collect()), sorted(plain.collect()));
         assert_eq!(sharded.with_label_values(&["test", "Insert"]).get(), 5.0);
-        // A reset drops the series, as the plain vector's does.
+        // A reset drops the series, as the plain vector's does (which still
+        // collects an empty family; a registry's gather skips empty ones).
         sharded.reset();
         plain.reset();
-        assert_eq!(sorted(sharded.collect()), sorted(plain.collect()));
+        let exported = |families: Vec<MetricFamily>| {
+            families.into_iter().filter(|family| !family.get_metric().is_empty()).collect::<Vec<_>>()
+        };
+        assert_eq!(exported(sharded.collect()), exported(plain.collect()));
         assert_eq!(sharded.with_label_values(&["test", "Insert"]).get(), 0.0);
     }
 
