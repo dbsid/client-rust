@@ -42,7 +42,7 @@ pub struct BlockingBridge {
     /// Whether the calling context waits through `run`.
     pub applies: fn() -> bool,
     /// Drives the future to completion.
-    pub run: fn(&tokio::runtime::Handle, std::pin::Pin<&mut dyn std::future::Future<Output = ()>>),
+    pub run: fn(std::pin::Pin<&mut dyn std::future::Future<Output = ()>>),
 }
 
 static BLOCKING_BRIDGE: std::sync::OnceLock<BlockingBridge> = std::sync::OnceLock::new();
@@ -50,6 +50,66 @@ static BLOCKING_BRIDGE: std::sync::OnceLock<BlockingBridge> = std::sync::OnceLoc
 /// Installs the process's [`BlockingBridge`]; the first installation wins.
 pub fn set_blocking_bridge(bridge: BlockingBridge) {
     let _ = BLOCKING_BRIDGE.set(bridge);
+}
+
+/// Whether the caller is an embedder's goroutine, whose waits go through the
+/// [`BlockingBridge`] (and which may park, so it holds no thread-local
+/// runtime guard across a call).
+pub(crate) fn on_bridged_goroutine() -> bool {
+    BLOCKING_BRIDGE.get().is_some_and(|bridge| (bridge.applies)())
+}
+
+/// Runs `run` inside `runtime`'s context unless the caller is a goroutine:
+/// its waits park through the bridge and need no tokio context, and a
+/// runtime guard held across a park would be dropped out of order once
+/// another goroutine on the same thread entered its own.
+pub fn in_runtime_unless_goroutine<R>(runtime: &tokio::runtime::Runtime, run: impl FnOnce() -> R) -> R {
+    if on_bridged_goroutine() {
+        return run();
+    }
+    let _runtime = runtime.enter();
+    run()
+}
+
+/// The client's async transaction API over the synchronous client-go stack
+/// (Go has only the synchronous one): on an embedder's goroutine `run` is
+/// the call itself, whose waits park the goroutine; elsewhere it runs in
+/// place on a multi-threaded tokio runtime, the worker handing its other
+/// tasks off while it blocks.
+///
+/// On a current-thread tokio runtime, which cannot block in place, `run`
+/// runs as is: a call that never waits completes, and one that waits fails
+/// at its wait.
+pub(crate) fn run_sync<R>(run: impl FnOnce() -> R) -> R {
+    if BLOCKING_BRIDGE.get().is_some_and(|bridge| (bridge.applies)()) {
+        return run();
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(run)
+        }
+        _ => run(),
+    }
+}
+
+/// Go's blocking wait, for the synchronous client-go stack (Part F of the
+/// go-shaped hot path plan): parks the calling goroutine until `future`
+/// completes, through the embedder's [`BlockingBridge`]. Outside a goroutine
+/// (the client's own tests) it blocks the thread: in place on a
+/// multi-threaded tokio runtime, else on a local executor.
+pub(crate) fn block_on_bridged<F: std::future::Future>(future: F) -> F::Output {
+    let output = std::cell::Cell::new(None);
+    {
+        let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
+        match BLOCKING_BRIDGE.get().filter(|bridge| (bridge.applies)()) {
+            Some(bridge) => (bridge.run)(future.as_mut()),
+            None => match tokio::runtime::Handle::try_current() {
+                Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future.as_mut())),
+                Err(_) => futures::executor::block_on(future.as_mut()),
+            },
+        }
+    }
+    output.into_inner().expect("the blocking wait completed its future")
 }
 
 /// Run a `Result`-returning future on the given Tokio runtime with nested-runtime detection.
@@ -77,7 +137,7 @@ where
         let output = std::cell::Cell::new(None);
         {
             let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
-            (bridge.run)(runtime.handle(), future.as_mut());
+            (bridge.run)(future.as_mut());
         }
         return output.into_inner().expect("blocking bridge completed the future");
     }
@@ -328,7 +388,7 @@ mod tests {
         static RUNS: AtomicUsize = AtomicUsize::new(0);
         super::set_blocking_bridge(super::BlockingBridge {
             applies: || true,
-            run: |_, future| {
+            run: |future| {
                 RUNS.fetch_add(1, Ordering::SeqCst);
                 futures::executor::block_on(future);
             },

@@ -76,9 +76,7 @@ impl NetworkTrafficDetails {
     }
 }
 
-tokio::task_local! {
-    static NETWORK_TRAFFIC_DETAILS: Arc<NetworkTrafficDetails>;
-}
+static NETWORK_TRAFFIC_DETAILS: crate::go::TaskLocal<Arc<NetworkTrafficDetails>> = crate::go::TaskLocal::new();
 
 /// Collect network details from all physical RPCs awaited by `future`.
 pub async fn with_network_traffic_details<F>(
@@ -114,6 +112,7 @@ impl NetworkCollector {
         self.stale_read || self.exec_details.is_some() || self.details.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn on_request(&self, request: &dyn crate::store::Request) -> Option<u64> {
         self.on_request_with_size(request, None)
     }

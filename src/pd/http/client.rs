@@ -38,15 +38,13 @@ macro_rules! log_request {
 
 /// Go `defaultCallerID`: the default caller ID of the PD HTTP client.
 pub(super) const DEFAULT_CALLER_ID: &str = "pd-http-client";
+#[cfg(test)]
 /// Go `defaultInnerCallerID`: the default caller ID of the inner PD HTTP
 /// client, used to distinguish the requests sent by the inner client via some
 /// internal logic.
 pub(super) const DEFAULT_INNER_CALLER_ID: &str = "pd-http-client-inner";
-pub(super) const HTTP_SCHEME: &str = "http";
-pub(super) const HTTPS_SCHEME: &str = "https";
 pub(super) const NETWORK_ERROR_STATUS: &str = "network error";
 
-pub(super) const DEFAULT_MEMBERS_INFO_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Header key definition constants.
@@ -119,24 +117,29 @@ impl HttpClient {
     pub async fn do_request(&self, req: HttpRequest) -> Result<HttpResponse> {
         match &self.transport {
             Transport::Custom(transport) => transport.round_trip(req).await,
+            // `reqwest` needs tokio's reactor: inside a runtime whatever the
+            // caller runs on.
             Transport::Reqwest(client) => {
-                let mut builder = client
-                    .request(req.method.clone(), req.url.as_str())
-                    .headers(req.headers.clone());
-                if !req.body.is_empty() {
-                    builder = builder.body(req.body.clone());
-                }
-                let resp = builder.send().await.map_err(transport_error)?;
-                let status = resp.status();
-                let headers = resp.headers().clone();
-                let body = resp.bytes().await.map_err(transport_error)?.to_vec();
-                Ok(HttpResponse {
-                    status_code: status.as_u16(),
-                    status: status.to_string(),
-                    headers,
-                    body,
-                    request: req,
+                crate::go::in_task_runtime(async {
+                    let mut builder = client
+                        .request(req.method.clone(), req.url.as_str())
+                        .headers(req.headers.clone());
+                    if !req.body.is_empty() {
+                        builder = builder.body(req.body.clone());
+                    }
+                    let resp = builder.send().await.map_err(transport_error)?;
+                    let status = resp.status();
+                    let headers = resp.headers().clone();
+                    let body = resp.bytes().await.map_err(transport_error)?.to_vec();
+                    Ok(HttpResponse {
+                        status_code: status.as_u16(),
+                        status: status.to_string(),
+                        headers,
+                        body,
+                        request: req,
+                    })
                 })
+                .await
             }
         }
     }

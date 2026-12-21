@@ -21,14 +21,15 @@ use futures::{
 use rand::RngExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
 
 use crate::async_util::Cancellation;
 use crate::common::Error;
 #[cfg(test)]
 use crate::kv::ReplicaReadType;
+#[cfg(test)]
+use crate::locate::HealthStatusDetail;
 use crate::locate::{
-    HealthStatusDetail, ReplicaFlowsType, ReplicaSelectorState, StoreHealthStatus,
+    ReplicaFlowsType, ReplicaSelectorState, StoreHealthStatus,
 };
 // Embedding clients supply store snapshots to the same native selector.
 #[doc(hidden)]
@@ -187,12 +188,22 @@ impl CachedRegion {
     }
 
     /// Source `Region.setSyncFlags`.
+    /// Like the source, a flag already set is not written again.
     fn set_sync_flags(&self, flags: u8) {
-        self.sync_flags.fetch_or(flags, Ordering::AcqRel);
+        if self.sync_flags.load(Ordering::Acquire) & flags != flags {
+            self.sync_flags.fetch_or(flags, Ordering::AcqRel);
+        }
     }
 
     /// Source `Region.resetSyncFlags`: clears `flags`, returning those set.
+    ///
+    /// Like the source, it reads first and writes only when one of `flags`
+    /// is set: every cached lookup calls it, and an unconditional write made
+    /// each lookup take the region's line from every other thread.
     fn take_sync_flags(&self, flags: u8) -> u8 {
+        if self.sync_flags.load(Ordering::Acquire) & flags == 0 {
+            return 0;
+        }
         self.sync_flags.fetch_and(!flags, Ordering::AcqRel) & flags
     }
 
@@ -1127,7 +1138,7 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
     bucket_refreshes: Arc<StdMutex<HashSet<RegionId>>>,
     gc_cursor: StdMutex<Option<Key>>,
     background_cancellation: Cancellation,
-    background_tasks: StdMutex<Vec<JoinHandle<()>>>,
+    background_tasks: StdMutex<Vec<crate::go::Task<()>>>,
     background_close: StdMutex<Option<Shared<BoxFuture<'static, ()>>>>,
     region_background_started: AtomicBool,
     store_background_started: AtomicBool,
@@ -1205,11 +1216,11 @@ impl<C: Send + Sync> RegionCache<C> {
         }
         let cache = Arc::downgrade(self);
         let cancellation = self.background_cancellation.child();
-        let task = tokio::spawn(async move {
+        let task = crate::go::spawn_background(async move {
             loop {
                 tokio::select! {
                     _ = cancellation.cancelled() => return,
-                    _ = tokio::time::sleep(CLEAN_CACHE_INTERVAL) => {}
+                    _ = crate::go::transport::sleep(CLEAN_CACHE_INTERVAL) => {}
                 }
                 let Some(cache) = cache.upgrade() else {
                     return;
@@ -1256,7 +1267,7 @@ impl<C: Send + Sync> RegionCache<C> {
             return false;
         }
         tasks.retain(|task| !task.is_finished());
-        tasks.push(tokio::spawn(build(cancellation)));
+        tasks.push(crate::go::spawn(build(cancellation)));
         true
     }
 
@@ -1422,11 +1433,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
         let cache = Arc::downgrade(self);
         let cancellation = self.background_cancellation.child();
-        let task = tokio::spawn(async move {
+        let task = crate::go::spawn_background(async move {
             loop {
                 tokio::select! {
                     _ = cancellation.cancelled() => return,
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = crate::go::transport::sleep(interval) => {}
                 }
                 let Some(cache) = cache.upgrade() else {
                     return;
@@ -1472,8 +1483,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             if !check_interval.is_zero() {
                 let cache = Arc::downgrade(self);
                 let cancellation = self.background_cancellation.child();
-                tasks.push(tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(check_interval);
+                tasks.push(crate::go::spawn_background(async move {
+                    let mut tick = crate::go::interval(check_interval);
                     tick.tick().await;
                     loop {
                         let Some(cache) = cache.upgrade() else {
@@ -1505,8 +1516,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
 
                 let cache = Arc::downgrade(self);
                 let cancellation = self.background_cancellation.child();
-                tasks.push(tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(check_interval);
+                tasks.push(crate::go::spawn_background(async move {
+                    let mut tick = crate::go::interval(check_interval);
                     tick.tick().await;
                     loop {
                         tokio::select! {
@@ -1531,8 +1542,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             if !flow_interval.is_zero() {
                 let cache = Arc::downgrade(self);
                 let cancellation = self.background_cancellation.child();
-                tasks.push(tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(flow_interval);
+                tasks.push(crate::go::spawn_background(async move {
+                    let mut tick = crate::go::interval(flow_interval);
                     tick.tick().await;
                     loop {
                         tokio::select! {
@@ -1550,8 +1561,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
 
         let cache = Arc::downgrade(self);
         let cancellation = self.background_cancellation.child();
-        tasks.push(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(REFRESH_STORE_LIST_INTERVAL);
+        tasks.push(crate::go::spawn_background(async move {
+            let mut tick = crate::go::interval(REFRESH_STORE_LIST_INTERVAL);
             tick.tick().await;
             loop {
                 tokio::select! {
@@ -1823,8 +1834,24 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 None
             }
         };
-        // Keep the cache-hit path allocation-free; only a PD load needs its
-        // own cancellation state and retry accounting.
+        // client-go `findRegionByKey`: a cached region has answered above.
+        // The PD load (`loadRegion`) is a future of its own behind one box,
+        // so a caller that awaits this lookup inline (every routed request,
+        // every key group) carries a pointer for the load, not its whole
+        // state: the retry budget, the PD call and the cache insert.
+        Box::pin(self.load_region_by_key(key, reload, backoffer)).await
+    }
+
+    /// client-go `findRegionByKey`'s miss: load the region from PD, or
+    /// reload one flagged for it (`reload`), and cache the answer.
+    async fn load_region_by_key(
+        &self,
+        key: &Key,
+        reload: Option<(RegionVerId, RegionWithLeader)>,
+        backoffer: Option<&mut RetryBackoffer>,
+    ) -> Result<RegionWithLeader> {
+        // Only a PD load needs its own cancellation state and retry
+        // accounting.
         let mut default_backoffer;
         let backoffer = match backoffer {
             Some(backoffer) => backoffer,
@@ -2107,7 +2134,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 StoreResolveState::Unresolved => {}
             }
         }
-        self.read_through_store_by_id(id)
+        // The PD load is the cold path: behind one box, its future is not part
+        // of every routed request's (the route functions await this inline).
+        Box::pin(self.read_through_store_by_id(id))
             .await?
             .ok_or_else(|| store_tombstone_error(id))
     }
@@ -3223,7 +3252,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             return;
         }
         tasks.retain(|task| !task.is_finished());
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::go::spawn(async move {
             let _refresh_guard = refresh_guard;
             let needs_refresh = {
                 let regions = cache.read_regions();
@@ -3484,6 +3513,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn store_health(&self, store_id: StoreId) -> Option<HealthStatusDetail> {
         self.store_cache
             .read()
@@ -3492,6 +3522,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .map(|store| store.health_status.detail())
     }
 
+    #[cfg(test)]
     pub(crate) fn store_health_status(&self, store_id: StoreId) -> Option<Arc<StoreHealthStatus>> {
         self.store_cache
             .read()
@@ -3576,12 +3607,29 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         ver_id: &RegionVerId,
         store_id: StoreId,
     ) -> Result<(Option<StoreLiveness>, bool)> {
+        if let Some(state) = self.cached_leader_store_state(ver_id, store_id) {
+            return state;
+        }
+        self.shared_store_by_id(store_id).await?;
+        Ok((
+            self.store_liveness(store_id),
+            self.store_epoch_is_stale(ver_id, store_id),
+        ))
+    }
+
+    /// [`Self::leader_store_state`] from the store cache alone: `None` when
+    /// the store is not resolved there (the caller loads it).
+    pub(crate) fn cached_leader_store_state(
+        &self,
+        ver_id: &RegionVerId,
+        store_id: StoreId,
+    ) -> Option<Result<(Option<StoreLiveness>, bool)>> {
         let expected = self
             .read_regions()
             .ver_id_to_region
             .get(ver_id)
             .and_then(|region| region.store_epochs.get(&store_id).copied());
-        if let Some(state) = self.store_cache.read().unwrap().get(&store_id).and_then(|store| {
+        self.store_cache.read().unwrap().get(&store_id).and_then(|store| {
             match store.resolve_state() {
                 StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok((
                     Some(StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire))),
@@ -3590,14 +3638,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 StoreResolveState::Tombstone => Some(Err(store_tombstone_error(store_id))),
                 StoreResolveState::Unresolved => None,
             }
-        }) {
-            return state;
-        }
-        self.shared_store_by_id(store_id).await?;
-        Ok((
-            self.store_liveness(store_id),
-            self.store_epoch_is_stale(ver_id, store_id),
-        ))
+        })
     }
 
     /// What a route to `target_peer` records about its store, under one
@@ -3610,33 +3651,39 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         target_peer: &metapb::Peer,
         self_zone_label: &str,
     ) -> Result<RouteTarget> {
-        {
-            let stores = self.store_cache.read().unwrap();
-            if let Some(store) = stores.get(&target_peer.store_id) {
-                match store.resolve_state() {
-                    StoreResolveState::Resolved | StoreResolveState::NeedCheck => {
-                        return Ok(RouteTarget {
-                            store_id: store.meta.id,
-                            address: crate::store::StoreAddr::new(&store.meta.address),
-                            endpoint_type: store.endpoint_type,
-                            access_location: crate::store::zone_access_location(
-                                self_zone_label,
-                                &store.zone_label,
-                            ),
-                            health_status: Some(store.health_status.clone()),
-                            token_count: store.token_count.clone(),
-                            access_index: access_index_in(&stores, region, target_peer, store.endpoint_type),
-                        });
-                    }
-                    StoreResolveState::Tombstone => {
-                        return Err(store_tombstone_error(target_peer.store_id))
-                    }
-                    StoreResolveState::Unresolved => {}
-                }
-            }
+        if let Some(target) = self.cached_route_target(region, target_peer, self_zone_label) {
+            return target;
         }
         let store = self.shared_store_by_id(target_peer.store_id).await?;
         Ok(self.route_target_of(region, target_peer, &store, self_zone_label))
+    }
+
+    /// [`Self::route_target`] from the store cache alone: `None` when the
+    /// store is not resolved there (the caller loads it).
+    pub(crate) fn cached_route_target(
+        &self,
+        region: &RegionWithLeader,
+        target_peer: &metapb::Peer,
+        self_zone_label: &str,
+    ) -> Option<Result<RouteTarget>> {
+        let stores = self.store_cache.read().unwrap();
+        let store = stores.get(&target_peer.store_id)?;
+        match store.resolve_state() {
+            StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok(RouteTarget {
+                store_id: store.meta.id,
+                address: crate::store::StoreAddr::new(&store.meta.address),
+                endpoint_type: store.endpoint_type,
+                access_location: crate::store::zone_access_location(
+                    self_zone_label,
+                    &store.zone_label,
+                ),
+                health_status: Some(store.health_status.clone()),
+                token_count: store.token_count.clone(),
+                access_index: access_index_in(&stores, region, target_peer, store.endpoint_type),
+            })),
+            StoreResolveState::Tombstone => Some(Err(store_tombstone_error(target_peer.store_id))),
+            StoreResolveState::Unresolved => None,
+        }
     }
 
     /// [`Self::route_target`] for a store the caller already holds.
@@ -3820,6 +3867,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         *self.health_feedback_callback.write().unwrap() = Some(callback);
     }
 
+    #[cfg(test)]
     pub(crate) fn tick_store_health(&self, now: Instant) {
         let health_statuses = self
             .store_cache
@@ -4947,7 +4995,7 @@ mod test {
                 Ok(region_with_leader(42, b"a", b"z")),
             ]);
             let cache = RegionCache::new(client.clone());
-            let mut backoffer = RetryBackoffer::new(Cancellation::default(), 1000);
+            let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1000);
             let result = cache
                 .load_region_with_backoff(b"b".to_vec().into(), previous, &mut backoffer)
                 .await
@@ -4966,7 +5014,7 @@ mod test {
     async fn pd_lookup_backoff_exhausts_and_preserves_diagnostics() {
         let client = Arc::new(MockRetryClient::default());
         let cache = RegionCache::new(client.clone());
-        let mut backoffer = RetryBackoffer::new(Cancellation::default(), 1);
+        let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1);
         let error = cache
             .read_through_region_by_key_with_backoff(b"a".to_vec().into(), &mut backoffer)
             .await
@@ -4989,7 +5037,7 @@ mod test {
             Ok(region_with_leader(42, b"a", b"b")),
         ]);
         let cache = RegionCache::new(client.clone());
-        let mut backoffer = RetryBackoffer::new(Cancellation::default(), 1);
+        let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1);
         assert_eq!(
             cache
                 .get_region_by_key_with_backoff(&b"a".to_vec().into(), &mut backoffer)
@@ -5034,7 +5082,7 @@ mod test {
             };
             client.get_region_responses.lock().await.push_back(response);
             let cache = RegionCache::new(client.clone());
-            let mut backoffer = RetryBackoffer::new(Cancellation::default(), 1000);
+            let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1000);
             assert!(cache
                 .read_through_region_by_key_with_backoff(b"a".to_vec().into(), &mut backoffer)
                 .await
@@ -5315,6 +5363,81 @@ mod test {
         assert!(Arc::ptr_eq(&first, &second));
         first.fetch_add(1, SeqCst);
         assert_eq!(second.load(SeqCst), 1);
+        Ok(())
+    }
+
+    /// The leader route as a plain function (client-go
+    /// `GetTiKVRPCContext`) is the route `route_replica` builds for the same
+    /// input, and it declines every input `route_replica` routes otherwise.
+    #[tokio::test]
+    async fn a_cached_leader_route_is_route_replicas_leader_route() -> Result<()> {
+        use crate::pd::{PdClient as _, ReplicaRouting as _};
+        let pd = Arc::new(MockRetryClient::default());
+        let mut cached = region(1, vec![], vec![]);
+        cached.leader = cached.region.peers.first().cloned();
+        pd.regions.lock().await.insert(1, cached);
+        let client =
+            crate::pd::PdRpcClient::new_with_pd_client(crate::Config::default(), crate::mock::MockKvConnect, pd, false)
+                .await?;
+        let region = client.region_for_key(&vec![1].into()).await?;
+        let state = crate::locate::ReplicaSelectorState::default();
+        let leader = crate::ReplicaReadConfig::default();
+        // The first route resolves the store and dials it; the fast path
+        // needs both cached.
+        let slow = client.route_replica(region.clone(), &leader, &state, false).await?;
+        let fast = client
+            .cached_leader_route(region.clone(), &leader, &state, false)
+            .unwrap_or_else(|_| panic!("a cached leader route is taken"));
+        assert_eq!(fast.target, slow.target);
+        assert_eq!(fast.target_peer, slow.target_peer);
+        assert_eq!(fast.physical_store_id, slow.physical_store_id);
+        assert!(fast.physical_endpoint_type == slow.physical_endpoint_type);
+        assert_eq!(fast.access_index, slow.access_index);
+        assert_eq!(fast.forwarded_host, slow.forwarded_host);
+        assert_eq!(fast.stale_read, slow.stale_read);
+        assert_eq!(fast.busy_threshold_ms, slow.busy_threshold_ms);
+        assert_eq!(fast.busy_threshold_disabled, slow.busy_threshold_disabled);
+        assert_eq!(fast.force_leader_read, slow.force_leader_read);
+        assert_eq!(fast.source_leader_read, slow.source_leader_read);
+        assert_eq!(fast.restores_suspect_leader, slow.restores_suspect_leader);
+        assert_eq!(fast.record_client_side_slow_score, slow.record_client_side_slow_score);
+        assert_eq!(fast.resource_control_replica_number, slow.resource_control_replica_number);
+        assert!(fast.resource_control_access_location == slow.resource_control_access_location);
+        assert!(Arc::ptr_eq(&fast.client, &slow.client));
+        assert!(Arc::ptr_eq(
+            fast.store_token_count.as_ref().unwrap(),
+            slow.store_token_count.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(fast.health_status.as_ref().unwrap(), slow.health_status.as_ref().unwrap()));
+        assert!(fast.region_with_leader == slow.region_with_leader);
+
+        // Inputs route_replica sends elsewhere: a stale read, a follower or
+        // mixed read, a busy-threshold read.
+        let stale = crate::ReplicaReadConfig { stale_read: true, ..Default::default() };
+        assert!(client.cached_leader_route(region.clone(), &stale, &state, true).is_err());
+        let follower = crate::ReplicaReadConfig {
+            read_type: crate::ReplicaReadType::Follower,
+            ..Default::default()
+        };
+        assert!(client.cached_leader_route(region.clone(), &follower, &state, true).is_err());
+        // A busy-threshold read on a leader that is not busy falls through
+        // route_replica's busy branch to the leader: the same route.
+        let busy = crate::ReplicaReadConfig { busy_threshold_ms: 50, ..Default::default() };
+        let slow = client.route_replica(region.clone(), &busy, &state, true).await?;
+        let fast = client
+            .cached_leader_route(region.clone(), &busy, &state, true)
+            .unwrap_or_else(|_| panic!("a leader that is not busy is routed directly"));
+        assert_eq!(fast.target_peer, slow.target_peer);
+        assert_eq!(fast.busy_threshold_ms, slow.busy_threshold_ms);
+        assert_eq!(fast.busy_threshold_disabled, slow.busy_threshold_disabled);
+        // A leader whose store reports a long wait is the busy branch's.
+        let leader_store = region.leader.as_ref().unwrap().store_id;
+        client.record_server_load(leader_store, 1_000);
+        assert_eq!(
+            client.cached_leader_route(region.clone(), &busy, &state, true).is_err(),
+            !cfg!(feature = "nextgen"),
+            "a busy leader takes the busy branch (NextGen disables it)"
+        );
         Ok(())
     }
 
@@ -6301,7 +6424,7 @@ mod test {
             .on_my_way_id
             .insert(7, Arc::new(Notify::new()));
 
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         cache.refresh_region_index(&mut backoffer).await?;
         let index = cache.read_regions();
         assert_eq!(
@@ -7979,14 +8102,14 @@ mod test {
         assert!(cache
             .get_region_by_key_with_backoff(
                 &vec![20].into(),
-                &mut RetryBackoffer::noop(Cancellation::default())
+                &mut RetryBackoffer::noop(Cancellation::background())
             )
             .await
             .is_err());
         assert!(cache
             .get_region_by_key_with_backoff(
                 &vec![25].into(),
-                &mut RetryBackoffer::noop(Cancellation::default())
+                &mut RetryBackoffer::noop(Cancellation::background())
             )
             .await
             .is_err());
@@ -8472,7 +8595,7 @@ mod test {
                     10,
                     true,
                     true,
-                    &mut RetryBackoffer::new(Cancellation::default(), 10_000),
+                    &mut RetryBackoffer::new(Cancellation::background(), 10_000),
                 )
                 .await?;
             assert_eq!(region_ids(&regions), vec![1]);
@@ -8525,7 +8648,7 @@ mod test {
         cache
             .add_region(client.regions.lock().await[&6].clone())
             .await;
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = cache
             .batch_locate_key_ranges(ranges.clone(), true, true, &mut backoffer)
             .await?;
@@ -8544,7 +8667,7 @@ mod test {
 
         client.batch_scan_unimplemented.store(true, SeqCst);
         let fallback_cache = RegionCache::new(client.clone());
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = fallback_cache
             .batch_locate_key_ranges(ranges, false, true, &mut backoffer)
             .await?;
@@ -8570,7 +8693,7 @@ mod test {
 
         let cache = RegionCache::new(Arc::new(MockRetryClient::default()));
         cache.add_region(region_with_leader(1, b"", b"")).await;
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = crate::trace::with_trace_context(
             crate::trace::TraceContext::new().with_trace_id(b"region-trace".to_vec()),
             cache.batch_locate_key_ranges(vec![key_range(b"a", b"z")], false, true, &mut backoffer),
@@ -8652,7 +8775,7 @@ mod test {
         }
         let cache = RegionCache::new(client.clone());
 
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let loaded = cache
             .batch_load_regions_with_key_range(
                 b"a".to_vec().into(),
@@ -8663,13 +8786,13 @@ mod test {
             .await?;
         assert_eq!(region_ids(&loaded), vec![2, 3]);
 
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let loaded = cache
             .load_regions_in_key_range(b"a".to_vec().into(), b"d".to_vec().into(), &mut backoffer)
             .await?;
         assert_eq!(region_ids(&loaded), vec![2, 3, 4]);
 
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = cache
             .locate_key_range(b"a".to_vec().into(), b"d".to_vec().into(), &mut backoffer)
             .await?;
@@ -9203,7 +9326,7 @@ mod test {
             .await
             .insert(1, region_with_leader(1, b"", b""));
         let cache = RegionCache::new(client);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         assert_eq!(
             region_ids(
                 &cache
@@ -9243,7 +9366,7 @@ mod test {
             .await
             .insert(1, region_with_leader(1, b"", b""));
         let cache = RegionCache::new(client.clone());
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = cache
             .batch_locate_key_ranges(vec![key_range(b"a", b"z")], false, true, &mut backoffer)
             .await?;
@@ -9266,7 +9389,7 @@ mod test {
                 .insert(id, region_with_leader(id, start, end));
         }
         let cache = RegionCache::new(client);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let loaded = cache
             .batch_load_regions_with_key_range(
                 b"a".to_vec().into(),
@@ -9405,7 +9528,7 @@ mod test {
             .await
             .insert(1, region_with_leader(1, b"", b""));
         let cache = RegionCache::new(client);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         cache.refresh_region_index(&mut backoffer).await?;
         assert!(cache.read_regions()
             .id_to_ver_id
@@ -9426,7 +9549,7 @@ mod test {
             .insert(1, region_with_leader(1, b"", b""));
         let cache = RegionCache::new(client);
         assert!(cache.add_region(region_with_leader(99, b"x", b"z")).await);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         cache.refresh_region_index(&mut backoffer).await?;
         let index = cache.read_regions();
         assert!(index.id_to_ver_id.contains_key(&1));
@@ -9450,11 +9573,11 @@ mod test {
         let second_cache = cache.clone();
         let (first, second) = tokio::join!(
             async move {
-                let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+                let mut backoffer = RetryBackoffer::noop(Cancellation::background());
                 first_cache.refresh_region_index(&mut backoffer).await
             },
             async move {
-                let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+                let mut backoffer = RetryBackoffer::noop(Cancellation::background());
                 second_cache.refresh_region_index(&mut backoffer).await
             }
         );
@@ -9473,7 +9596,7 @@ mod test {
         let expected = region_with_leader(1, b"", b"");
         client.regions.lock().await.insert(1, expected.clone());
         let cache = RegionCache::new(client);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         cache.refresh_region_index(&mut backoffer).await?;
         assert_eq!(
             cache.get_region_by_key(&b"key".to_vec().into()).await?,
