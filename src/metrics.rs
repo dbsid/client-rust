@@ -1031,6 +1031,13 @@ impl ShardedCounterVec {
         self.get_metric_with_label_values(values)
             .expect("counter label cardinality mismatch")
     }
+
+    /// `prometheus::CounterVec::reset`: drops every child, so the vector
+    /// exports none until a label set is asked for again (a child kept
+    /// from before counts on but is no longer exported).
+    pub fn reset(&self) {
+        self.inner.children.lock().expect("counter vector lock poisoned").clear();
+    }
 }
 
 impl Collector for ShardedCounterVec {
@@ -1820,6 +1827,11 @@ mod tests {
         };
         assert_eq!(sorted(sharded.collect()), sorted(plain.collect()));
         assert_eq!(sharded.with_label_values(&["test", "Insert"]).get(), 5.0);
+        // A reset drops the series, as the plain vector's does.
+        sharded.reset();
+        plain.reset();
+        assert_eq!(sorted(sharded.collect()), sorted(plain.collect()));
+        assert_eq!(sharded.with_label_values(&["test", "Insert"]).get(), 0.0);
     }
 
     use super::*;
