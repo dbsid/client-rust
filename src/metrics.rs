@@ -584,10 +584,6 @@ impl ShardBuckets {
     fn get(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
         &self.lines[index / 8].0[index % 8]
     }
-
-    fn iter(&self) -> impl Iterator<Item = &std::sync::atomic::AtomicU64> {
-        self.lines.iter().flat_map(|line| line.0.iter()).take(self.len)
-    }
 }
 
 impl HistogramShard {
